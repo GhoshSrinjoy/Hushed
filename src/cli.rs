@@ -2,7 +2,8 @@
 
 use crate::baseline::Baseline;
 use crate::judge::{Rules, RunResult};
-use crate::{paths, report, source, tracer};
+use crate::tracer::{self, Program};
+use crate::{paths, report, source};
 use clap::{Args, Parser, Subcommand};
 use pyo3::prelude::*;
 use std::path::Path;
@@ -109,15 +110,15 @@ pub fn main(py: Python<'_>, argv: Vec<String>) -> PyResult<i32> {
 
 fn run(py: Python<'_>, args: RunArgs) -> PyResult<i32> {
     let target = args.command[0].clone();
-    let path = Path::new(&target);
-    let mut roots = if args.module {
-        vec![paths::absolute(".")]
-    } else if path.is_dir() {
-        vec![paths::absolute(&target)]
-    } else if path.is_file() {
-        paths::folders(&paths::absolute(&target))
+    let path = paths::absolute(&target);
+    let (program, mut roots) = if args.module {
+        (Program::Module, vec![paths::absolute(".")])
     } else {
-        return complain(py, &format!("can't open file '{target}': no such file"));
+        match Program::at(&path) {
+            Ok(program) if Path::new(&path).is_dir() => (program, vec![path]),
+            Ok(program) => (program, paths::folders(&path)),
+            Err(e) => return complain(py, &format!("can't open file '{target}': {e}")),
+        }
     };
     if let Err(e) = paths::check(&args.include) {
         return complain(py, &e);
@@ -136,7 +137,7 @@ fn run(py: Python<'_>, args: RunArgs) -> PyResult<i32> {
     let options = tracer::Options {
         target,
         args: args.command[1..].to_vec(),
-        module: args.module,
+        program,
         roots,
         timing: !args.exceptions_only,
         all: args.all,

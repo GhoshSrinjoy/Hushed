@@ -11,8 +11,8 @@ hushed run [OPTIONS] SCRIPT [ARGS]...
 hushed run [OPTIONS] -m MODULE [ARGS]...
 ```
 
-Runs a script, a folder with a `__main__.py`, or (with `-m`) a module, exactly as `python` would:
-same `sys.argv`, same `sys.path[0]`, and `__name__ == "__main__"`. The script's output is untouched.
+Runs a script, a folder or zip file with a `__main__.py`, or (with `-m`) a module, exactly as `python`
+would: same `sys.argv`, same `sys.path`, and `__name__ == "__main__"`. The script's output is untouched.
 The report goes to stderr when the script is done, which includes the threads it left running and its
 `atexit` handlers, and also after a crash or Ctrl+C.
 

@@ -6,6 +6,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import zipfile
 
 from support import FIXTURES, Project, hidden, hushed
 
@@ -106,7 +107,7 @@ class RunTests(unittest.TestCase):
         self.assertEqual(report["status"], "exit")
         self.assertEqual(json.loads(out), {"args": ["a", "--flag"], "pickled": True, "frame_freed": True})
 
-    def test_script_sees_what_plain_python_shows(self):
+    def test_program_sees_what_plain_python_shows(self):
         source = """\
             import atexit, inspect, pickle, sys, threading
 
@@ -121,18 +122,25 @@ class RunTests(unittest.TestCase):
                 pickles("after the main thread")
 
             names = {name: str(value) for name, value in globals().items() if name.startswith("__")}
-            names["__loader__"] = type(__loader__).__name__  # as text it contains an address
+            names["__loader__"] = type(__loader__).__name__  # as text they contain an address
+            names["__spec__"] = [getattr(__spec__, name, None) for name in ("name", "origin", "parent")]
             print(sorted(names.items()), sys.argv, sys.path)
             print(inspect.getsource(late), sys.modules["__main__"].__dict__ is globals())
             atexit.register(pickles, "at exit")
             threading.Thread(target=late).start()
             """
         with Project(script=source) as project:
-            for flags in ((), ("-P",)):  # -P: don't put the script's folder into sys.path
-                with self.subTest(flags=flags):
-                    plain = project.python(*flags, "script.py", "a", "--flag")
-                    watched = project.python(*flags, "-m", "hushed", "run", "script.py", "a", "--flag")
-                    self.assertIn("at exit", plain.stdout)
+            project.write("tool", source)
+            project.write("folder/__main__.py", source)
+            with zipfile.ZipFile(os.path.join(project.path, "app.zip"), "w") as z:
+                z.write(os.path.join(project.path, "script.py"), "__main__.py")
+            # -P: don't put the folder of a script into sys.path
+            for flag, program in (("", "script.py"), ("-P", "script.py"), ("", "tool"), ("", "folder"),
+                                  ("-P", "folder"), ("", "app.zip"), ("", "-m folder")):
+                with self.subTest(flag=flag, program=program):
+                    plain = project.python(*flag.split(), *program.split(), "a", "--flag")
+                    watched = project.python(*flag.split(), "-m", "hushed", "run", *program.split(), "a", "--flag")
+                    self.assertIn("at exit", plain.stdout, plain.stderr)
                     self.assertEqual(watched.stdout, plain.stdout, watched.stderr)
 
     def test_loads_nothing_but_itself(self):
@@ -333,6 +341,9 @@ class RunTests(unittest.TestCase):
 
     def test_command_line_errors(self):
         self.assertEqual(hushed("run", "no_such_script.py").returncode, 2)
+        missing = hushed("run", "-m", "no_such_module")
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn(f"{sys.executable}: No module named no_such_module\n", missing.stderr)  # as Python says it
         self.assertEqual(hushed("run").returncode, 2)
         self.assertEqual(hushed("--help").returncode, 0)
 

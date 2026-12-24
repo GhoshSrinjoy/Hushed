@@ -28,10 +28,31 @@ const TIMING_HOOKS: [(&str, &str); 5] = [
 /// Is `run` running a program?
 pub static RUNNING: AtomicBool = AtomicBool::new(false);
 
+/// What `python` can run besides `-c`.
+pub enum Program {
+    Module,        // `python -m name`
+    Main,          // the `__main__.py` in a folder or a zip file
+    File(Vec<u8>), // a script, or compiled code: what is in the file
+}
+
+impl Program {
+    /// What there is to run at this path.
+    pub fn at(path: &str) -> std::io::Result<Program> {
+        if Path::new(path).is_dir() {
+            return Ok(Program::Main);
+        }
+        let content = std::fs::read(path)?;
+        // a zip file ends with a table of contents, whose last part can hold a comment
+        let end = content.len().saturating_sub(22 + 65_535);
+        let is_zip = content[end..].windows(4).any(|bytes| bytes == b"PK\x05\x06");
+        Ok(if is_zip { Program::Main } else { Program::File(content) })
+    }
+}
+
 pub struct Options {
     pub target: String,
     pub args: Vec<String>,
-    pub module: bool,
+    pub program: Program,
     pub roots: Vec<String>,
     pub timing: bool,
     pub all: bool, // list functions that never ran in every watched file, not only the script's
@@ -178,37 +199,31 @@ impl RunResult {
 
 /// Run the program. In a child it forked, which gets here as well, there is no report.
 pub fn run(py: Python<'_>, opts: &Options) -> PyResult<(RunResult, bool)> {
-    // like `python script.py` (or `python folder/`, or `python -m module`)
-    let script = paths::absolute(&opts.target);
-    let path0 = if opts.module {
-        paths::absolute(".")
-    } else if Path::new(&script).is_dir() {
-        script.clone()
-    } else {
-        paths::import_folder(&script).unwrap_or_default()
-    };
+    let path = paths::absolute(&opts.target);
     let sys = py.import("sys")?;
-    let safe: bool = sys.getattr("flags")?.getattr("safe_path")?.extract()?; // `python -P` adds no folder
+    let modules = sys.getattr("modules")?;
+    let (own_argv, own_path, own_main) = (
+        sys.getattr("argv")?,
+        sys.getattr("path")?,
+        modules.get_item("__main__")?,
+    );
     let watch = Watch::start(py, &opts.roots, opts.timing)?;
     RUNNING.store(true, Ordering::Relaxed);
-    let (sys_path, saved_argv) = (sys.getattr("path")?, sys.getattr("argv")?);
-    let saved_path0 = sys_path.get_item(0)?;
-    let modules = sys.getattr("modules")?;
-    let own_main = modules.get_item("__main__")?;
-    sys.setattr(
-        "argv",
-        PyList::new(py, std::iter::once(&opts.target).chain(&opts.args))?,
-    )?;
-    if !safe {
-        sys_path.set_item(0, path0)?;
-    }
+
+    let mut argv = vec![match opts.program {
+        Program::Module => "-m", // until its file is found
+        _ => &opts.target,
+    }];
+    argv.extend(opts.args.iter().map(String::as_str));
+    sys.setattr("argv", PyList::new(py, argv)?)?;
+    sys.setattr("path", import_path(&own_path, &opts.program, &path)?)?;
+    let main = new_main(py)?;
+    modules.set_item("__main__", &main)?;
     let clock = Instant::now();
-    let extension = Path::new(&script).extension().unwrap_or_default();
-    let is_source = !opts.module && (extension == "py" || extension == "pyw") && Path::new(&script).is_file();
-    let outcome = if is_source {
-        run_file(py, &script)
-    } else {
-        run_other(py, if opts.module { &opts.target } else { &script }, opts.module)
+    let outcome = match &opts.program {
+        Program::Module => run_main_of(py, &opts.target, true),
+        Program::Main => run_main_of(py, "__main__", false),
+        Program::File(content) => run_file(&main, &path, content),
     };
 
     let mut result = RunResult::new(&opts.target, opts.timing);
@@ -232,19 +247,12 @@ pub fn run(py: Python<'_>, opts: &Options) -> PyResult<(RunResult, bool)> {
     }
     finish(py);
     result.seconds = clock.elapsed().as_secs_f64();
-    modules.set_item("__main__", own_main)?; // what the program still has goes now, while it is watched
+    let entry: Option<String> = main.getattr("__file__").and_then(|file| file.extract()).ok();
+    sys.setattr("argv", own_argv)?;
+    sys.setattr("path", own_path)?;
+    modules.set_item("__main__", own_main)?;
+    drop(main); // what the program still has goes now, while it is watched
     watch.stop(py);
-    let entry = if opts.module {
-        module_file(py, &opts.target) // while sys.path[0] still finds it
-    } else if Path::new(&script).is_dir() {
-        Some(Path::new(&script).join("__main__.py").to_string_lossy().into_owned())
-    } else {
-        Some(script.clone())
-    };
-    sys.setattr("argv", saved_argv)?;
-    if !safe {
-        sys_path.set_item(0, saved_path0)?;
-    }
     let report = !watch.in_fork();
     if report {
         watch.fill(py, &mut result, &opts.rules, entry.as_deref(), opts.all)?;
@@ -254,37 +262,65 @@ pub fn run(py: Python<'_>, opts: &Options) -> PyResult<(RunResult, bool)> {
     Ok((result, report))
 }
 
-/// Run a file like `python script.py` does. It finds everything there that it would find without hushed.
-fn run_file(py: Python<'_>, script: &str) -> PyResult<()> {
-    let builtins = py.import("builtins")?;
-    let loader = py.import("_frozen_importlib_external")?.getattr("SourceFileLoader")?;
+// The program has to find everything the way `python` sets it up, so the following does what `python` does.
+
+/// `sys.path` for the program, from hushed's own.
+fn import_path<'py>(own: &Bound<'py, PyAny>, program: &Program, path: &str) -> PyResult<Bound<'py, PyList>> {
+    let py = own.py();
+    let sys_path = own.call_method0("copy")?.cast_into::<PyList>()?;
+    let is_safe: bool = py.import("sys")?.getattr("flags")?.getattr("safe_path")?.extract()?; // `python -P`
+    if !is_safe {
+        sys_path.del_item(0)?; // where hushed's own command is
+    }
+    let first = match program {
+        Program::Main => Some(path.to_owned()),
+        _ if is_safe => None,
+        Program::Module => Some(paths::absolute(".")),
+        Program::File(_) => paths::import_folder(path),
+    };
+    if let Some(first) = first {
+        sys_path.insert(0, first)?;
+    }
+    Ok(sys_path)
+}
+
+/// The `__main__` module, before anything runs in it.
+fn new_main(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     let main = PyModule::new(py, "__main__")?;
-    main.setattr("__builtins__", &builtins)?;
-    main.setattr("__loader__", loader.call1(("__main__", script))?)?;
-    main.setattr("__file__", script)?;
+    main.setattr("__builtins__", py.import("builtins")?)?;
     if py.version_info() < (3, 14) {
         main.setattr("__annotations__", PyDict::new(py))?;
     }
+    Ok(main)
+}
+
+fn run_file(main: &Bound<'_, PyModule>, path: &str, content: &[u8]) -> PyResult<()> {
+    let py = main.py();
+    let (builtins, importlib) = (py.import("builtins")?, py.import("_frozen_importlib_external")?);
+    let is_compiled = content.starts_with(importlib.getattr("MAGIC_NUMBER")?.extract()?);
+    let (loader, code) = if is_compiled {
+        let code = PyBytes::new(py, content.get(16..).unwrap_or_default()); // after the header
+        let code = py.import("marshal")?.call_method1("loads", (code,))?;
+        ("SourcelessFileLoader", code)
+    } else {
+        let source = PyBytes::new(py, content);
+        let code = builtins.call_method1("compile", (source, path, "exec", 0, true))?;
+        ("SourceFileLoader", code)
+    };
+    main.setattr("__loader__", importlib.getattr(loader)?.call1(("__main__", path))?)?;
+    main.setattr("__file__", path)?;
     if py.version_info() < (3, 15) {
         main.setattr("__cached__", py.None())?;
     }
-    py.import("sys")?.getattr("modules")?.set_item("__main__", &main)?;
-    let source = PyBytes::new(py, &std::fs::read(script)?);
-    let code = builtins.call_method1("compile", (source, script, "exec", 0, true))?;
     builtins.call_method1("exec", (code, main.dict()))?;
     Ok(())
 }
 
-/// Run a module like `python -m` does, or a folder, a zip file or compiled code like `python path`. That
-/// imports more modules than the program itself may need.
-fn run_other(py: Python<'_>, target: &str, is_module: bool) -> PyResult<()> {
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("run_name", "__main__")?;
-    if is_module {
-        kwargs.set_item("alter_sys", true)?;
-    }
-    let function = if is_module { "run_module" } else { "run_path" };
-    py.import("runpy")?.call_method(function, (target,), Some(&kwargs))?;
+/// Run a module, or the `__main__` in the first folder of `sys.path`, in the `__main__` module. This is
+/// the function that `python` itself calls.
+fn run_main_of(py: Python<'_>, module: &str, is_module: bool) -> PyResult<()> {
+    py.import("runpy")?
+        .call_method1("_run_module_as_main", (module, is_module))?;
     Ok(())
 }
 
@@ -302,19 +338,6 @@ fn finish(py: Python<'_>) {
             e.write_unraisable(py, None); // Ctrl+C while waiting, for one: Python carries on as well
         }
     }
-}
-
-/// The file `python -m name` runs: the module's own, or its `__main__` for a package.
-fn module_file(py: Python<'_>, name: &str) -> Option<String> {
-    let util = py.import("importlib.util").ok()?;
-    let find = |name: &str| util.call_method1("find_spec", (name,)).ok().filter(|s| !s.is_none());
-    let spec = find(name)?;
-    let spec = if spec.getattr("submodule_search_locations").ok()?.is_none() {
-        spec
-    } else {
-        find(&format!("{name}.__main__"))?
-    };
-    spec.getattr("origin").ok()?.extract().ok()
 }
 
 /// The standard library and hushed itself: never watched. Nor are installed packages, but `Roots` knows
