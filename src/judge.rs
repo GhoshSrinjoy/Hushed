@@ -247,8 +247,8 @@ impl<'r> Judge<'r> {
         let bases: HashSet<&str> = c.bases.iter().map(String::as_str).collect();
         let strict = self.rules.strict && mine;
         let parsed = c.source.as_ref().and_then(|path| self.parsed(path, strict));
-        let site = parsed.map(|p| p.catch_site(c.caught.line, &bases));
-        let (site, hidden, handler) = match site.filter(|_| c.stop == Stop::Handler) {
+        let site = parsed.map(|p| p.catch_site(c.caught.line, c.stop == Stop::With, &bases));
+        let (site, hidden, handler) = match site.filter(|_| c.stop.is_handler()) {
             _ if c.stop == Stop::Task => ("task", true, None),
             _ if c.stop == Stop::Gather => ("gather", strict, None),
             _ if c.stop == Stop::Asked => ("future", strict, None),
@@ -262,7 +262,7 @@ impl<'r> Judge<'r> {
             ),
             _ => ("unknown", false, None),
         };
-        let kind = if mine || c.stop != Stop::Handler {
+        let kind = if mine || !c.stop.is_handler() {
             site
         } else {
             library_kind(&c.caught)

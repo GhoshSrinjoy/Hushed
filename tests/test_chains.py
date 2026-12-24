@@ -51,6 +51,56 @@ class ChainTests(unittest.TestCase):
             looks_for_an_attribute()
             """)), {("tells_someone", "ValueError"): 1, ("looks_for_an_attribute", "ValueError"): 1})
 
+    def test_errors_that_come_and_go_while_the_first_is_being_handled(self):
+        helpers = """\
+            def look_up(table, key):
+                try:
+                    try:
+                        return table[key]
+                    except TypeError:   # another type, so the KeyError goes on from here
+                        return None
+                except KeyError:
+                    return None
+            """
+        self.assertEqual(hidden(report("""\
+            import helpers
+
+            def own_code():
+                try:
+                    int("x")
+                except Exception:
+                    try:
+                        try:
+                            {}["key"]
+                        except TypeError:
+                            pass
+                    except KeyError:
+                        pass
+
+            def library_code():
+                try:
+                    int("x")
+                except Exception:
+                    helpers.look_up({}, "key")
+
+            def made_from_it():
+                try:
+                    int("x")
+                except Exception as e:
+                    try:
+                        {}["key"]
+                    except KeyError:
+                        try:
+                            raise RuntimeError("no default either") from e
+                        except RuntimeError:
+                            pass
+
+            own_code()
+            library_code()
+            made_from_it()
+            """, helpers=helpers)), {("own_code", "ValueError"): 1, ("library_code", "ValueError"): 1,
+                                    ("made_from_it", "ValueError"): 1})
+
     def test_an_error_that_led_to_the_final_one_is_not_lost(self):
         self.assertEqual(hidden(report("""\
             def step():
@@ -83,6 +133,41 @@ class ChainTests(unittest.TestCase):
             raised_from_the_chain()
             raised_in_a_group()
             """)), {("raised_from_the_chain", "RuntimeError"): 1})
+
+    def test_the_first_error_is_raised_when_the_fallback_fails_too(self):
+        got = report("""\
+            def primary():
+                raise ValueError("no such user")
+
+            def fallback():
+                raise OSError("the cache is empty")
+
+            def load():
+                try:
+                    return primary()
+                except ValueError as e:
+                    try:
+                        return fallback()
+                    except Exception:
+                        raise e     # and the traceback says what happened "during handling"
+
+            def handles_it():
+                try:
+                    load()
+                except ValueError as e:
+                    return str(e)
+
+            def drops_it():
+                try:
+                    load()
+                except Exception:
+                    pass
+
+            handles_it()
+            drops_it()
+            """)
+        self.assertEqual({(s["type"], s["caught"]["function"], s["hidden"]) for s in got["swallowed"]},
+                         {("ValueError", "handles_it", False), ("ValueError", "drops_it", True)})
 
     def test_raised_again_with_another_traceback(self):
         got = report("""\

@@ -106,6 +106,94 @@ class RunTests(unittest.TestCase):
         self.assertEqual(report["status"], "exit")
         self.assertEqual(json.loads(out), {"args": ["a", "--flag"], "pickled": True, "frame_freed": True})
 
+    def test_tells_except_finally_and_with_apart(self):
+        source = """\
+            import contextlib, threading
+
+            lock = threading.Lock()
+
+            def fail():
+                raise ValueError("bad row")
+
+            def finally_closes(file):
+                try:
+                    fail()
+                finally:
+                    try:
+                        file.close()
+                    except OSError:
+                        pass
+                    return
+
+            def finally_tries_twice():
+                try:
+                    fail()
+                finally:
+                    try:
+                        try:
+                            return
+                        except KeyError:
+                            pass
+                    except ValueError:
+                        raise
+
+            def finally_locks():
+                try:
+                    fail()
+                finally:
+                    with lock:
+                        pass
+                    return
+
+            def with_in_finally():
+                try:
+                    pass
+                finally:
+                    with contextlib.suppress(ValueError):
+                        fail()
+
+            def with_over_lines():
+                with (
+                    lock,
+                    contextlib.suppress(ValueError),
+                ):
+                    fail()
+
+            def bare():
+                try:
+                    fail()
+                except KeyError:
+                    raise
+                except:
+                    pass
+
+            def types_over_lines():
+                try:
+                    fail()
+                except (
+                    KeyError,
+                    Exception,
+                ):
+                    pass
+
+            finally_closes(open(__file__))
+            finally_tries_twice()
+            finally_locks()
+            with_in_finally()
+            with_over_lines()
+            bare()
+            types_over_lines()
+            """
+        with Project(app=source) as p:
+            proc = p.run("app.py")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            found = {function: (kind, hidden)
+                     for (function, _), (_, kind, hidden) in swallowed(p.report()).items()}
+        self.assertEqual(found, {
+            "finally_closes": ("finally", True), "finally_tries_twice": ("finally", True),
+            "finally_locks": ("finally", True), "with_in_finally": ("with", False),
+            "with_over_lines": ("with", False), "bare": ("except", True), "types_over_lines": ("except", True)})
+
     def test_library_handlers_are_judged_by_the_same_rules(self):
         with tempfile.TemporaryDirectory() as tmp:
             lib, app = os.path.join(tmp, "lib"), os.path.join(tmp, "app")
@@ -158,8 +246,12 @@ class RunTests(unittest.TestCase):
                 time.sleep(0.2)
                 int(text)
 
+            def after_the_main_thread(text):
+                threading.main_thread().join()
+                int(text)
+
             atexit.register(tidy)
-            threading.Thread(target=late, args=["y"]).start()
+            threading.Thread(target=after_the_main_thread, args=["y"]).start()
             ThreadPoolExecutor().submit(late, "z")
             print("last line")
             if len(sys.argv) > 1:

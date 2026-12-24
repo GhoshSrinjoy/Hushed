@@ -187,46 +187,49 @@ impl Parsed {
         self.ignores.get(&line).map_or(&[], Vec::as_slice)
     }
 
-    /// Find the construct that caught an exception at `line`. Python reports the first clause of a
-    /// try statement as the catch point even when a later clause matched, so the clause is picked
-    /// by matching the exception's class names (`type_names`: every class in its MRO).
-    pub fn catch_site(&self, line: usize, type_names: &HashSet<&str>) -> Site<'_> {
+    /// Find the construct that caught an exception. `line` is where its code starts. For a `try`
+    /// statement that is the header of its first clause even when a later one matched, so the clause
+    /// is picked by matching the exception's class names (`type_names`: every class in its MRO). For
+    /// `finally` it is in the first statement of the block. That can be a `with` as well, so `is_with`
+    /// has to say if this was the end of one.
+    pub fn catch_site(&self, line: usize, is_with: bool, type_names: &HashSet<&str>) -> Site<'_> {
         let mut innermost: Option<Node> = None;
         let mut stack = vec![self.tree.root_node()];
         while let Some(n) = stack.pop() {
-            let (start, end) = (line_of(n), n.end_position().row + 1);
-            if line < start || line > end {
+            if line < line_of(n) || line > n.end_position().row + 1 {
                 continue;
             }
-            match n.kind() {
-                "with_statement" if start == line => {
-                    let suppress = is_suppress(n, &self.source);
-                    return Site::With { suppress };
-                }
-                "try_statement" if innermost.is_none_or(|t| start > line_of(t)) => innermost = Some(n),
-                _ => {}
+            let children = children(n);
+            let in_header = || {
+                let colon = children.iter().find(|c| c.kind() == ":");
+                colon.is_some_and(|colon| line <= line_of(*colon))
+            };
+            let can_be = match n.kind() {
+                "with_statement" => is_with && in_header(),
+                "except_clause" => !is_with && in_header(),
+                "finally_clause" => !is_with,
+                _ => false,
+            };
+            if can_be && innermost.is_none_or(|i| i.start_byte() < n.start_byte()) {
+                innermost = Some(n);
             }
-            stack.extend(children(n));
+            stack.extend(children);
         }
-        let Some(try_node) = innermost else {
-            return Site::Unknown;
-        };
-        let parts = named(try_node);
-        let finally_start = parts
-            .iter()
-            .find(|p| p.kind() == "finally_clause")
-            .and_then(|f| named(*f).into_iter().find(|b| b.kind() == "block"))
-            .and_then(|b| named(b).first().map(|s| line_of(*s)));
-        if finally_start.is_some_and(|f| line >= f) {
-            return Site::Finally; // return/break/continue inside `finally` dropped it
-        }
-        let clauses: Vec<Node> = parts.into_iter().filter(|p| p.kind() == "except_clause").collect();
-        let Some(first) = clauses.first() else {
-            return Site::Unknown;
-        };
-        let clause = clauses.iter().find(|c| self.matches(**c, type_names)).unwrap_or(first);
-        match self.report.handlers.iter().find(|h| h.line == line_of(*clause)) {
-            Some(h) => Site::Except(h),
+        match innermost {
+            Some(n) if n.kind() == "with_statement" => Site::With {
+                suppress: is_suppress(n, &self.source),
+            },
+            Some(n) if n.kind() == "finally_clause" => Site::Finally, // by a return/break/continue in it
+            Some(first) => {
+                let clauses = first.parent().map(named).unwrap_or_default();
+                let clause = clauses
+                    .into_iter()
+                    .filter(|c| c.kind() == "except_clause")
+                    .find(|c| self.matches(*c, type_names))
+                    .unwrap_or(first);
+                let handler = self.report.handlers.iter().find(|h| h.line == line_of(clause));
+                handler.map_or(Site::Unknown, Site::Except)
+            }
             None => Site::Unknown,
         }
     }

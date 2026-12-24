@@ -16,8 +16,10 @@ pub struct Place {
 /// What stopped an error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Stop {
-    /// A handler: `except`, `finally`, or the end of a `with` block.
+    /// A handler: `except` or `finally`.
     Handler,
+    /// The end of a `with` block.
+    With,
     /// The end of its asyncio task. `caught` is the last line it passed there.
     Task,
     /// `gather(return_exceptions=True)`, which returned it as a result. `caught` is that call.
@@ -26,6 +28,13 @@ pub enum Stop {
     Asked,
     /// The `error_callback` of a `multiprocessing` pool. `caught` is that function.
     Callback,
+}
+
+impl Stop {
+    /// Was it the code at `caught`? Otherwise that is only where the program was.
+    pub fn is_handler(self) -> bool {
+        matches!(self, Self::Handler | Self::With)
+    }
 }
 
 /// Errors of one type, raised and caught at the same places, after which the run went on.

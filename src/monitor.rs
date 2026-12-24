@@ -439,6 +439,25 @@ impl Monitor {
         }
     }
 
+    /// `raise e` in the handler of another error, for example when a fallback has failed too: from
+    /// now on that one is behind `e`.
+    fn takes_along(&self, exc: &Bound<'_, PyAny>, key: usize) {
+        if self.state().pending.len() < 2 {
+            return;
+        }
+        let Ok(context) = exc.getattr(intern!(exc.py(), "__context__")) else {
+            return;
+        };
+        let context = context.as_ptr() as usize;
+        let mut st = self.state();
+        let Some(seq) = st.pending.get(&context).map(|p| p.seq) else {
+            return;
+        };
+        if let Some(p) = st.pending.get_mut(&key).filter(|p| !p.behind.contains(&(context, seq))) {
+            p.behind.push((context, seq));
+        }
+    }
+
     /// The exception at `key` has moved. The ones that led to it are not lost once it has left the
     /// handlers that caught them, because its traceback shows them too. While such a handler is
     /// still running they are: `except Exception: try: notify() except KeyError: pass`.
@@ -447,14 +466,22 @@ impl Monitor {
             Some(p) if !p.behind.is_empty() => p.behind.iter().map(|&(k, s)| (k, s, p.hands_on())).collect(),
             _ => return,
         };
-        let handled = being_handled(py);
+        let mut handled = vec![being_handled(py)];
         let mut st = self.state();
         let mut done = FxHashSet::default();
+        // Those that led to the one being handled can be in handlers around that one's. If they have
+        // left theirs, it was when that one did, and nothing has changed for them.
+        while let Some(k) = handled.pop() {
+            if let Some(p) = st.pending.get(&k).filter(|_| done.insert(k)) {
+                handled.extend(p.behind.iter().map(|(k, _)| k));
+            }
+        }
+        done.insert(key); // after `raise e`, `e` can be behind an error that is behind `e`
         while let Some((k, seq, fate)) = todo.pop() {
             let Some(p) = st.pending.get_mut(&k).filter(|p| p.seq == seq) else {
                 continue;
             };
-            if k != handled && done.insert(k) {
+            if done.insert(k) {
                 p.fate = fate;
                 todo.extend(p.behind.iter().map(|&(k, s)| (k, s, p.hands_on())));
             }
@@ -709,7 +736,10 @@ impl Monitor {
                 count: s.tally.count,
                 logged: s.tally.logged,
                 raised: lines.place(s.raised.0.bind(py), s.raised.1)?,
-                stop: s.stop,
+                stop: match s.stop {
+                    Stop::Handler if is_with(s.caught.0.bind(py), s.caught.1).unwrap_or(false) => Stop::With,
+                    stop => stop,
+                },
                 source: source_file(py, &caught.file),
                 caught,
                 tests: tests.into_iter().map(|(name, _)| name.to_string()).collect(),
@@ -827,6 +857,7 @@ impl Monitor {
                     let origin = st.keep(&c);
                     st.pending.entry(key).and_modify(|p| p.origin = origin);
                 }
+                self.takes_along(exc, key);
                 self.flies(code, offset, key, true); // same exception, propagating or raised again
                 self.hand_on(py, key);
                 return py.None();
@@ -884,6 +915,14 @@ impl Monitor {
 }
 
 // ---------------------------------------------------------------- from Python objects to plain data
+
+/// Is the handler at this offset the end of a `with` block? The first instruction of a handler is
+/// always the same, and the second one tells.
+fn is_with(code: &Bound<'_, PyAny>, offset: u32) -> PyResult<bool> {
+    let codes = code.py().import("opcode")?.getattr("opmap")?;
+    let second = code.getattr("co_code")?.get_item(offset + 2)?;
+    second.eq(codes.get_item("WITH_EXCEPT_START")?)
+}
 
 /// Finds the line of an instruction, with each code object's `co_lines()` read once.
 #[derive(Default)]

@@ -34,7 +34,9 @@ traceback starts.
 An error raised while another one is being handled carries that one along (`__context__`,
 `__cause__`), so the first one isn't lost: it shows up in the traceback of the second. That only
 holds once the second error leaves the handler. If it is caught inside, like the `KeyError` in
-`except Exception: try: notify() except KeyError: pass`, the first error is still swallowed.
+`except Exception: try: notify() except KeyError: pass`, the first error is still swallowed. And if the
+handler of the second one raises the first one again (`raise e`), it's the second that shows up in the
+traceback of the first.
 
 ## Library functions it recognises
 
