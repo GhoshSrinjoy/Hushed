@@ -188,19 +188,8 @@ pub fn run(py: Python<'_>, opts: &Options) -> PyResult<RunResult> {
     } else {
         runpy.call_method("run_path", (&script,), Some(&kwargs))
     };
-    let seconds = clock.elapsed().as_secs_f64();
-    watch.stop(py);
-    let entry = if opts.module {
-        module_file(py, &opts.target) // while sys.path[0] still finds it
-    } else if Path::new(&script).is_dir() {
-        Some(Path::new(&script).join("__main__.py").to_string_lossy().into_owned())
-    } else {
-        Some(script.clone())
-    };
-    sys.setattr("argv", saved_argv)?;
-    sys_path.set_item(0, saved_path0)?;
 
-    let mut result = RunResult::new(&opts.target, seconds, opts.timing);
+    let mut result = RunResult::new(&opts.target, opts.timing);
     if let Err(err) = outcome {
         let value = err.value(py).clone().into_any();
         if err.is_instance_of::<PySystemExit>(py) {
@@ -219,8 +208,36 @@ pub fn run(py: Python<'_>, opts: &Options) -> PyResult<RunResult> {
             result.crashed(&value, &tb, watch.roots())?;
         }
     }
+    finish(py);
+    result.seconds = clock.elapsed().as_secs_f64();
+    watch.stop(py);
+    let entry = if opts.module {
+        module_file(py, &opts.target) // while sys.path[0] still finds it
+    } else if Path::new(&script).is_dir() {
+        Some(Path::new(&script).join("__main__.py").to_string_lossy().into_owned())
+    } else {
+        Some(script.clone())
+    };
+    sys.setattr("argv", saved_argv)?;
+    sys_path.set_item(0, saved_path0)?;
     watch.fill(py, &mut result, &opts.rules, entry.as_deref(), opts.all)?;
     Ok(result)
+}
+
+/// What Python does between the end of the script and the end of the process: wait for its threads
+/// and executors, then call its `atexit` handlers. Errors there belong in the report too.
+fn finish(py: Python<'_>) {
+    let call = |module: &str, function: &str| -> PyResult<()> {
+        if let Ok(module) = py.import("sys")?.getattr("modules")?.get_item(module) {
+            module.call_method0(function)?;
+        }
+        Ok(())
+    };
+    for (module, function) in [("threading", "_shutdown"), ("atexit", "_run_exitfuncs")] {
+        if let Err(e) = call(module, function) {
+            e.write_unraisable(py, None); // Ctrl+C while waiting, for one: Python carries on as well
+        }
+    }
 }
 
 /// The file `python -m name` runs: the module's own, or its `__main__` for a package.

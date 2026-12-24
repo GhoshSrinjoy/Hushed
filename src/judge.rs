@@ -57,12 +57,12 @@ pub struct RunResult {
 }
 
 impl RunResult {
-    pub fn new(target: &str, seconds: f64, timing: bool) -> Self {
+    pub fn new(target: &str, timing: bool) -> Self {
         RunResult {
             target: target.to_owned(),
             status: "ok",
             exit_code: 0,
-            seconds,
+            seconds: 0.0,
             timing,
             error: None,
             error_at: None,

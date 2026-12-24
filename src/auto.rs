@@ -43,7 +43,8 @@ impl Session {
             return Ok(());
         }
         self.watch.stop(py);
-        let mut result = RunResult::new(&self.target, self.started.elapsed().as_secs_f64(), self.watch.timing);
+        let mut result = RunResult::new(&self.target, self.watch.timing);
+        result.seconds = self.started.elapsed().as_secs_f64();
         let crash = py.import("sys")?.getattr("last_exc").ok().filter(|e| !e.is_none());
         if let Some(exc) = crash {
             result.crashed(&exc, &exc.getattr("__traceback__")?, self.watch.roots())?;

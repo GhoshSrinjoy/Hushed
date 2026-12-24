@@ -7,7 +7,7 @@ import tempfile
 import textwrap
 import unittest
 
-from support import FIXTURES, hushed
+from support import FIXTURES, Project, hidden, hushed
 
 if sys.version_info < (3, 12):
     raise unittest.SkipTest("hushed needs Python 3.12+")
@@ -140,6 +140,44 @@ class RunTests(unittest.TestCase):
                 report = json.load(f)["run"]
         self.assertEqual(swallowed(report), {("fallback", "ValueError"): (1, "library", False),
                                              ("swallow", "ValueError"): (1, "library", True)})
+
+    def test_what_happens_after_the_last_line_counts_too(self):
+        source = '''\
+            import atexit, sys, threading, time
+            from concurrent.futures import ThreadPoolExecutor
+
+            def tidy():
+                try:
+                    int("x")
+                except Exception:
+                    pass
+                print("tidied")
+
+            def late(text):
+                time.sleep(0.2)
+                int(text)
+
+            atexit.register(tidy)
+            threading.Thread(target=late, args=["y"]).start()
+            ThreadPoolExecutor().submit(late, "z")
+            print("last line")
+            if len(sys.argv) > 1:
+                raise RuntimeError(sys.argv[1])
+            '''
+        lost = {("tidy", "ValueError"): 1, ("Thread._bootstrap_inner", "ValueError"): 1,
+                ("_WorkItem.run", "ValueError"): 1}
+        for how in "run", "python":
+            with self.subTest(how), Project(app=source) as p:
+                if how == "python":
+                    p.write("app.py", "import hushed\n" + textwrap.dedent(source))
+                proc = getattr(p, how)("app.py")
+                self.assertEqual((proc.returncode, proc.stdout), (0, "last line\ntidied\n"), proc.stderr)
+                self.assertEqual(hidden(p.report()), lost)
+                proc = getattr(p, how)("app.py", "boom")
+                self.assertEqual((proc.returncode, proc.stdout), (1, "last line\ntidied\n"), proc.stderr)
+                self.assertEqual((p.report()["status"], hidden(p.report())), ("crash", lost))
+                self.assertEqual(proc.stderr.count("RuntimeError: boom\n"), 1)
+                self.assertLess(proc.stderr.index("RuntimeError: boom\n"), proc.stderr.index("Exception in thread"))
 
     def test_fail_on_swallowed(self):
         self.assertEqual(run("cases.py", "--fail-on-swallowed")[0], 3)
