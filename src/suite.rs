@@ -43,8 +43,10 @@ impl Suite {
         paths::check(&folders).map_err(PyValueError::new_err)?;
         let baseline = baseline.as_deref().map(Baseline::read).transpose();
         let baseline = baseline.map_err(|e| PyValueError::new_err(e.replace("--write", "--hushed-write")))?;
+        let watch = Watch::start(py, &folders, false)?;
+        watch.monitor.get().set_test(None);
         Ok(Suite {
-            watch: Watch::start(py, &folders, false)?,
+            watch,
             started: Instant::now(),
             rules: Rules { strict, baseline },
             show_all,
@@ -66,7 +68,7 @@ impl Suite {
 
     /// Stop watching without a report.
     fn cancel(&self, py: Python<'_>) {
-        self.watch.stop(py);
+        self.watch.cancel(py);
     }
 
     /// Stop watching and return what was recorded, for `merge` in the main process.
@@ -116,7 +118,7 @@ impl Suite {
     /// Stop watching and return everything that was recorded, here and in the worker processes.
     fn records(&self, py: Python<'_>) -> PyResult<Records> {
         self.watch.stop(py);
-        let mut records = self.watch.monitor.get().take(py)?;
+        let mut records = self.watch.records(py)?;
         records.merge(std::mem::take(&mut *self.others()));
         Ok(records)
     }

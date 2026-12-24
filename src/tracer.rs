@@ -1,8 +1,9 @@
 //! Run a script under sys.monitoring, from `sys.argv` to its exit code.
 
 use crate::judge::{Judge, Location, Rules, RunResult};
-use crate::monitor::{self, Monitor};
+use crate::monitor::{self, Lines, Monitor};
 use crate::paths::{self, Roots};
+use crate::records::Records;
 use pyo3::exceptions::{
     PyGeneratorExit, PyKeyboardInterrupt, PyRuntimeError, PyStopAsyncIteration, PyStopIteration, PySystemExit,
 };
@@ -43,7 +44,6 @@ pub struct Options {
 /// `sys.monitoring` switched on for one `Monitor`, until `stop`.
 pub struct Watch {
     pid: u32,
-    tool: u8,
     events: Vec<i64>,
     pub timing: bool,
     pub monitor: Py<Monitor>,
@@ -52,6 +52,10 @@ pub struct Watch {
 impl Watch {
     /// Start watching the code under `roots`, except the standard library and installed packages.
     pub fn start(py: Python<'_>, roots: &[String], timing: bool) -> PyResult<Watch> {
+        Watch::begin(py, Roots::new(roots, &skip_dirs(py)?), timing)
+    }
+
+    pub fn begin(py: Python<'_>, roots: Roots, timing: bool) -> PyResult<Watch> {
         let mon = py.import("sys")?.getattr("monitoring")?;
         let tool = (3..=4u8) // the tool ids with no assigned role
             .find(|i| mon.call_method1("get_tool", (*i,)).is_ok_and(|t| t.is_none()))
@@ -67,7 +71,8 @@ impl Watch {
         let monitor = Bound::new(
             py,
             Monitor::new(
-                Roots::new(roots, &skip_dirs(py)?),
+                tool,
+                roots,
                 timing,
                 mon.getattr("DISABLE")?.unbind(),
                 control_flow.into_any().unbind(),
@@ -83,7 +88,6 @@ impl Watch {
         mon.call_method1("use_tool_id", (tool, "hushed"))?;
         let watch = Watch {
             pid: std::process::id(),
-            tool,
             events: hooks.iter().map(|(id, _)| *id).collect(),
             timing,
             monitor: monitor.unbind(),
@@ -97,6 +101,7 @@ impl Watch {
             if os.hasattr("register_at_fork")? {
                 let kwargs = PyDict::new(py);
                 kwargs.set_item("before", watch.monitor.getattr(py, "before_fork")?)?;
+                kwargs.set_item("after_in_child", watch.monitor.getattr(py, "after_fork_in_child")?)?;
                 os.call_method("register_at_fork", (), Some(&kwargs))?;
             }
             Ok(())
@@ -108,21 +113,37 @@ impl Watch {
         Ok(watch)
     }
 
-    /// Is this a child that the program forked? The parent reports.
+    /// Is this a child that the program forked? It leaves its records to its parent, which reports.
     pub fn in_fork(&self) -> bool {
         std::process::id() != self.pid
     }
 
     pub fn stop(&self, py: Python<'_>) {
-        self.monitor.get().watching.store(false, Ordering::Relaxed);
+        let monitor = self.monitor.get();
+        monitor.stop(py);
         let Ok(mon) = py.import("sys").and_then(|sys| sys.getattr("monitoring")) else {
             return;
         };
-        let _ = mon.call_method1("set_events", (self.tool, 0));
         for id in &self.events {
-            let _ = mon.call_method1("register_callback", (self.tool, *id, py.None()));
+            let _ = mon.call_method1("register_callback", (monitor.tool, *id, py.None()));
         }
-        let _ = mon.call_method1("free_tool_id", (self.tool,));
+        let _ = mon.call_method1("free_tool_id", (monitor.tool,));
+    }
+
+    /// Stop, and forget what was recorded.
+    pub fn cancel(&self, py: Python<'_>) {
+        self.stop(py);
+        self.monitor.get().children(py); // removes what they left behind
+    }
+
+    /// What was recorded, here and in the processes that the program started. Call it after `stop`.
+    pub fn records(&self, py: Python<'_>) -> PyResult<Records> {
+        let monitor = self.monitor.get();
+        let mut records = monitor.records(py, &mut Lines::default())?;
+        let mut children = monitor.children(py);
+        monitor.find_files(py, children.iter_mut().map(|c| &mut c.records).chain([&mut records]))?;
+        records.add_children(children);
+        Ok(records)
     }
 
     pub fn roots(&self) -> &Roots {
@@ -138,8 +159,7 @@ impl Watch {
         entry: Option<&str>,
         all: bool,
     ) -> PyResult<()> {
-        let records = self.monitor.get().take(py)?;
-        Judge::new(self.roots(), rules).fill(result, &records, entry, all);
+        Judge::new(self.roots(), rules).fill(result, &self.records(py)?, entry, all);
         Ok(())
     }
 }
@@ -247,6 +267,8 @@ pub fn run(py: Python<'_>, opts: &Options) -> PyResult<(RunResult, bool)> {
     let report = !watch.in_fork();
     if report {
         watch.fill(py, &mut result, &opts.rules, entry.as_deref(), opts.all)?;
+    } else {
+        watch.monitor.get().end(py);
     }
     Ok((result, report))
 }

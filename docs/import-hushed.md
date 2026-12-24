@@ -372,5 +372,6 @@ check like this after the program, or use `hushed run --fail-on-swallowed` ([Usi
   swallows it.
 - `hushed run app.py` gives the same report without the import. Inside `hushed run` the import does
   nothing, so the report isn't printed twice.
-- `multiprocessing` workers and forked children don't print reports of their own.
+- `multiprocessing` workers and forked children don't print reports of their own. What happened there is in
+  the program's report.
 - No report is printed when the program is killed, or ends with `os._exit()`.

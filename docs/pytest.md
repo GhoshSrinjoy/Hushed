@@ -142,6 +142,9 @@ in [Accepting errors you know about](report.md#accepting-errors-you-know-about).
 Failed and skipped tests and errors that a test expects (`pytest.raises`, `xfail`) aren't listed, because
 pytest reports them itself. `unittest` test cases that pytest runs are named like any other test.
 
+Errors in worker processes, such as a pool or a server that a fixture starts, are reported with the test
+that was running at the time.
+
 It works together with pytest-xdist (`-n auto`): the worker processes send what they saw to the main one,
 which prints one report. Each worker imports your code, so an error swallowed during an import counts once
 per worker. It also works together with pytest-cov.

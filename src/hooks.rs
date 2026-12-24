@@ -25,12 +25,20 @@ pub enum Hook {
     PoolResult,
     /// `multiprocessing` starts a worker process.
     Worker,
+    /// Someone looks at the exit code of such a process.
+    ExitCode,
+    /// A worker process wraps the error of a task, to send it back as the result.
+    SentBack,
+    /// A process sends something to another one, for example that result.
+    Sends,
+    /// A worker process is about to end.
+    Ends,
     /// `subprocess` starts a program.
     Subprocess,
 }
 
 /// Functions known by module and name.
-const KNOWN: [(&str, &str, Hook); 12] = [
+const KNOWN: [(&str, &str, Hook); 11] = [
     ("traceback", "TracebackException.__init__", Hook::Traceback),
     ("rich.traceback", "Traceback.extract", Hook::Report),
     // pytest reports every error it makes one of these of: failed tests, skipped ones, ...
@@ -46,10 +54,20 @@ const KNOWN: [(&str, &str, Hook); 12] = [
     ("concurrent.futures._base", "Future.set_exception", Hook::Failed),
     ("multiprocessing.pool", "ApplyResult._set", Hook::PoolResult),
     ("multiprocessing.pool", "MapResult._set", Hook::PoolResult),
-    ("multiprocessing.process", "BaseProcess.start", Hook::Worker),
     ("subprocess", "Popen._execute_child", Hook::Subprocess),
 ];
-/// Library functions that do this whatever library they are in.
+/// Functions known by name in any library: `multiprocessing` has copies and extensions, such as
+/// `multiprocess` and `loky`.
+const ANYWHERE: [(&str, Hook); 7] = [
+    ("BaseProcess.start", Hook::Worker),
+    ("BaseProcess.exitcode", Hook::ExitCode),
+    ("ExceptionWithTraceback.__init__", Hook::SentBack),
+    ("_ExceptionWithTraceback.__init__", Hook::SentBack),
+    ("Connection._send_bytes", Hook::Sends),
+    ("PipeConnection._send_bytes", Hook::Sends),
+    ("_flush_std_streams", Hook::Ends),
+];
+/// Functions and methods of any library that report an error, whatever class they are in.
 const REPORTERS: [&str; 3] = ["capture_exception", "format_exception", "print_exception"];
 
 /// The hook for a function that isn't the user's, if it is one of these.
@@ -59,6 +77,9 @@ pub fn find(code: &Bound<'_, PyAny>) -> Option<Hook> {
         .iter()
         .find(|(module, name, _)| *name == qualname && is_function(code, module, name));
     if let Some((_, _, hook)) = known {
+        return Some(*hook);
+    }
+    if let Some((_, hook)) = ANYWHERE.iter().find(|(name, _)| *name == qualname) {
         return Some(*hook);
     }
     let reports = qualname

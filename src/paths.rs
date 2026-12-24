@@ -1,5 +1,6 @@
 //! File paths: which files are the user's code, and short names to show for them.
 
+use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
 
 /// Python's `os.path.normcase`: lower case with backslashes on Windows, unchanged elsewhere.
@@ -43,9 +44,13 @@ pub fn check(folders: &[String]) -> Result<(), String> {
     }
 }
 
+/// What cloudpickle, and with it joblib, calls the file of a function that it sends to another process
+/// by value: one of the script itself, or one that is inside another function.
+pub const BY_VALUE: &str = "<dynamic-code>";
+
 /// The folders whose code is watched (`mine`) and the ones that are not (`skip`: the standard
 /// library, installed packages and hushed itself).
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Roots {
     mine: Vec<String>,
     skip: Vec<String>,
@@ -78,6 +83,9 @@ impl Roots {
     /// The innermost folder decides: a virtual environment can be inside a watched folder, and a
     /// folder that is watched because the user named it can be inside `site-packages`.
     pub fn is_mine(&self, filename: &str) -> bool {
+        if filename == BY_VALUE {
+            return true; // `Monitor::find_files` finds out whose it really is
+        }
         let path = normcase(filename);
         self.mine.iter().any(|root| {
             path.strip_prefix(root.as_str())

@@ -37,10 +37,12 @@ that: from `asyncio.gather(..., return_exceptions=True)`, from the `exception()`
 `concurrent.futures` future, or in the `error_callback` of a `multiprocessing` pool. hushed can't tell what
 the code did with them, so it lists them without counting them as swallowed.
 
-**Not watched.** Processes the program started that hushed did not see into: `multiprocessing` and
-`ProcessPoolExecutor` workers, forked children, and Python programs of yours started with `subprocess`.
-Errors swallowed there are not in the report, so it doesn't end in a "✓ no swallowed errors". The same
-goes for a run in which none of the code that ran was in a [watched folder](commands.md#which-code-is-watched).
+**Not watched.** Processes the program started that hushed did not see into: Python programs of yours
+started with `subprocess`, and a forked child that was still running at the end. Errors swallowed there
+are not in the report, so it doesn't end in a "✓ no swallowed errors". The same goes for a run in which
+none of the code that ran was in a [watched folder](commands.md#which-code-is-watched). The workers of
+`multiprocessing` and `ProcessPoolExecutor` and other forked children [are watched](how-it-works.md#other-processes),
+and what happened there is in this report.
 
 **Caught on purpose.** Errors that were expected or handled visibly (caught by a handler for a
 specific type, logged with a traceback, or suppressed), counted on one line. Use `--all` to list
@@ -48,7 +50,7 @@ them in the same format.
 
 **Time per function.** The slowest named functions (top 10, or `--top N`). Each time includes the
 calls the function makes. A recursive function is counted once, from its outermost call. Time a
-generator or coroutine spends suspended doesn't count.
+generator or coroutine spends suspended doesn't count. The times of several processes are added up.
 
 **Never ran.** Functions defined in the script's own file that were never called. With `--all`,
 those in every watched file: a big program rarely uses all of its code, so that list is long.
@@ -78,8 +80,9 @@ file, not a hidden failure.
 | a `finally` block that runs `return`, `break` or `continue` (which discards the error) | dropped by a `finally` block | swallowed |
 | a `with` block whose context manager suppressed it (`contextlib.suppress`, ...) | suppressed by a `with` block | caught on purpose, except `suppress` [with `--strict`](#strict) |
 | the thread machinery: the error ended a thread while the rest of the program kept going | killed its thread | swallowed |
+| `multiprocessing`: the error ended a worker process | killed its worker process | swallowed; caught on purpose if the program looked at the `exitcode` of the process |
 | asyncio: the error ended a task, and nothing awaited the task or logged the error | ended its asyncio task | swallowed |
-| a pool (`ThreadPoolExecutor`, `multiprocessing.pool`), which keeps the error of a task until someone asks for the result | kept as the result of a pool task; nothing read it | swallowed; not listed if `result()` or `get()` raised it, because then it is followed from there |
+| a pool (`ThreadPoolExecutor`, `ProcessPoolExecutor`, `multiprocessing.pool`), which keeps the error of a task until someone asks for the result | kept as the result of a pool task; nothing read it | swallowed; not listed if `result()` or `get()` raised it, because then it is followed from there |
 | `asyncio.gather(..., return_exceptions=True)`, `exception()` of a future, the `error_callback` of a pool | returned as a result by `gather(return_exceptions=True)`, ... | returned as a result, or swallowed [with `--strict`](#strict); caught on purpose if the code then raised or logged it |
 | library code: the standard library, a framework, `concurrent.futures`, ... | caught inside library code, then why | by the same rules, read from the library's source |
 
@@ -119,7 +122,7 @@ off, doesn't count.
 - an error that pytest or `unittest` caught: the test failed, was skipped or expected the error
   (`pytest.raises`), and they say so themselves;
 - `StopIteration`, `StopAsyncIteration` and `GeneratorExit`, which are control flow, and `sys.exit()` in a
-  thread, which only ends the thread.
+  thread or a worker process, which only ends that one.
 
 ### Strict
 
@@ -239,6 +242,7 @@ With `-v` the report also lists the `print()` calls and the assigned variable na
       }
     ],
     "not_watched": [],
+    "processes": 1,
     "functions": [{"function": "main", "file": "pipeline.py", "line": 38, "calls": 1, "seconds": 0.0004}],
     "never_ran": [],
     "files": ["pipeline.py"],
@@ -254,14 +258,15 @@ With `-v` the report also lists the `print()` calls and the assigned variable na
 | `timing` | `false` with `--exceptions-only`; `functions` and `never_ran` are then empty |
 | `never_ran` | functions that never ran, in the script's own file (in every watched file with `--all`) |
 | `error`, `error_at` | for a crash: the error, and where in your code it was raised |
-| `swallowed[].kind` | `"except"`, `"with"`, `"finally"`, `"thread"`, `"task"`, `"pool"`, `"gather"`, `"future"`, `"callback"`, `"library"`, or `"unknown"` when the source couldn't be read |
+| `swallowed[].kind` | `"except"`, `"with"`, `"finally"`, `"thread"`, `"process"`, `"task"`, `"pool"`, `"gather"`, `"future"`, `"callback"`, `"library"`, or `"unknown"` when the source couldn't be read |
 | `swallowed[].caught` | what stopped the error; for a `"task"` the last line it passed, for `"gather"` and `"future"` the call that returned it, for a `"callback"` the function that got it |
 | `swallowed[].hidden` | `true` for swallowed errors, `false` for errors that were accepted or caught on purpose |
 | `swallowed[].logged` | `true` if its traceback was logged or printed at least once |
 | `swallowed[].accepted` | `"comment"` or `"baseline"` for an accepted error, else `null` |
 | `swallowed[].handler` | the `except` clause that caught it (also in library code); `verdict`, what its own code does, is one of `ignored`, `printed`, `logged-message`, `logged`, `fallback`, `reraised`, and `accepts` lists the types its `# hushed: ignore` comment names (`"*"` for all) |
 | `swallowed[].tests` | only with `pytest --hushed-json`: the tests it happened in, in order; empty when it happened outside a test |
-| `not_watched[]` | processes that weren't watched: `what` (`"worker process"`, `"forked process"`, or a command like `"python job.py"`), `count`, and where they were `started` |
+| `not_watched[]` | processes that weren't watched: `what` (a command like `"python job.py"`, `"worker process"` or `"forked process"`, with `", still running"` after it when that is why), `count`, and where they were `started` |
+| `processes` | how many processes were watched, with the program's own |
 | `files` | the watched files that ran code |
 | `summary` | how many errors were swallowed (`hidden_errors`), returned as results and never raised or logged, accepted, and caught on purpose |
 

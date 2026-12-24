@@ -29,6 +29,7 @@ fn main(py: Python<'_>, argv: Vec<String>) -> PyResult<i32> {
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(main, m)?)?;
     m.add_function(wrap_pyfunction!(auto::watch, m)?)?;
+    m.add_function(wrap_pyfunction!(monitor::workers::follow, m)?)?;
     m.add_class::<monitor::Monitor>()?;
     m.add_class::<auto::Session>()?;
     m.add_class::<suite::Suite>()?;

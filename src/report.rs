@@ -3,6 +3,7 @@
 //! order with the script's output.
 
 use crate::judge::{RunResult, Swallowed, Unwatched};
+use crate::records::STILL_RUNNING;
 use crate::source::{verdict_text, FileReport, Function};
 use indexmap::IndexMap;
 use pyo3::prelude::*;
@@ -233,6 +234,10 @@ fn errors(out: &mut Out, result: &RunResult, show_all: bool, names: &Names) {
             1 => "1 file".to_owned(),
             n => format!("{n} files"),
         };
+        let processes = match result.processes {
+            1 => String::new(),
+            n => format!(" in {n} processes"),
+        };
         let sure = in_results.is_empty()
             && result.not_watched.is_empty()
             && result.lost_workers == 0
@@ -241,7 +246,7 @@ fn errors(out: &mut Out, result: &RunResult, show_all: bool, names: &Names) {
         out.line(if sure {
             vec![
                 seg(format!("{tick} no {new}swallowed errors"), "bold green"),
-                seg(format!("  ({files} watched)"), "dim"),
+                seg(format!("  ({files} watched{processes})"), "dim"),
             ]
         } else {
             vec![seg(format!("no {new}swallowed errors found, but"), "bold")]
@@ -389,6 +394,12 @@ fn how_many(errors: &[&Swallowed], what: &str) -> String {
 }
 
 fn not_watched(u: &Unwatched) -> String {
+    if let Some(process) = u.what.strip_suffix(STILL_RUNNING) {
+        return match u.count {
+            1 => format!("1 {process} was still running"),
+            n => format!("{n} {process}es were still running"),
+        };
+    }
     match (u.what.as_str(), u.count) {
         (command, 1) if command.starts_with("python") => format!("`{command}` was not watched"),
         (command, n) if command.starts_with("python") => format!("`{command}` ran {n} times and was not watched"),

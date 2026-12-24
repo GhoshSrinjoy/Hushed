@@ -69,6 +69,7 @@ pub struct RunResult {
     pub error_at: Option<Location>,
     pub swallowed: Vec<Swallowed>,
     pub not_watched: Vec<Unwatched>,
+    pub processes: usize, // that were watched: this one and those it started
     pub functions: Vec<FunctionStats>,
     pub never_ran: Vec<Location>,
     pub files: Vec<String>,
@@ -98,6 +99,7 @@ impl RunResult {
             error_at: None,
             swallowed: Vec::new(),
             not_watched: Vec::new(),
+            processes: 1,
             functions: Vec::new(),
             never_ran: Vec::new(),
             files: Vec::new(),
@@ -130,11 +132,7 @@ impl<'r> Judge<'r> {
     /// Fill `result` with what was recorded. "Never ran" covers the program's own `entry` file, or
     /// every watched file with `all`: a big program rarely runs all its code.
     pub fn fill(&mut self, result: &mut RunResult, records: &Records, entry: Option<&str>, all: bool) {
-        for c in records
-            .caught
-            .iter()
-            .filter(|c| !by_test_runner(c) && !ends_a_thread(c))
-        {
+        for c in records.caught.iter().filter(|c| !is_passed_on(c) && !only_ends_it(c)) {
             let mut swallowed = self.swallowed(c);
             swallowed.tests = result.suite.then(|| c.tests.clone());
             result.swallowed.push(swallowed);
@@ -150,6 +148,7 @@ impl<'r> Judge<'r> {
                 s.caught.line,
             )
         });
+        result.processes = 1 + records.processes;
         result.not_watched = records
             .unwatched
             .iter()
@@ -253,6 +252,7 @@ impl<'r> Judge<'r> {
             _ if c.stop == Stop::Gather => ("gather", strict, None),
             _ if c.stop == Stop::Asked => ("future", strict, None),
             _ if c.stop == Stop::Callback => ("callback", strict, None),
+            _ if c.stop == Stop::ExitCode => ("process", false, None),
             Some(Site::Finally) => ("finally", true, None),
             Some(Site::With { suppress }) => ("with", strict && suppress, None),
             Some(Site::Except(h)) => (
@@ -267,9 +267,10 @@ impl<'r> Judge<'r> {
         } else {
             library_kind(&c.caught)
         };
-        // Python prints the traceback of an error that kills a thread, but the program goes on
-        let logged = c.logged && kind != "thread";
-        let hidden = hidden && !logged;
+        // Python prints the traceback of an error that kills a thread or a process, but the program
+        // goes on
+        let logged = c.logged && !matches!(kind, "thread" | "process");
+        let hidden = (hidden || kind == "process" && c.stop == Stop::Handler) && !logged;
         let ignored = match (&handler, parsed) {
             (Some(h), _) => source::accepts(&h.accepts, &bases),
             (None, Some(p)) => source::accepts(p.ignored_at(c.caught.line), &bases),
@@ -320,25 +321,32 @@ impl<'r> Judge<'r> {
     }
 }
 
-/// Did pytest or unittest catch it? Then the test failed, was skipped or expected the error, and
-/// they say so.
-fn by_test_runner(c: &Caught) -> bool {
+/// Did something catch it only to pass it on? When pytest or unittest did, the test failed, was skipped
+/// or expected the error, and they say so. The server of a `multiprocessing` manager raises it again
+/// in the process that called it.
+fn is_passed_on(c: &Caught) -> bool {
     let file = c.caught.file.replace('\\', "/");
-    file.contains("/_pytest/") || file.ends_with("/unittest/case.py")
+    file.contains("/_pytest/") || file.ends_with("/unittest/case.py") || c.caught.function == "Server.serve_client"
 }
 
-/// Did a thread call `sys.exit()`? That ends the thread, and isn't an error.
-fn ends_a_thread(c: &Caught) -> bool {
-    c.bases.iter().any(|b| b == "SystemExit") && library_kind(&c.caught) == "thread"
+/// `sys.exit()` in a thread or a worker process ends that one, and isn't an error. Ctrl+C ends all
+/// processes at once, and the program's own status says so.
+fn only_ends_it(c: &Caught) -> bool {
+    let is = |name: &str| c.bases.iter().any(|b| b == name);
+    match library_kind(&c.caught) {
+        "thread" => is("SystemExit"),
+        "process" => is("SystemExit") || is("KeyboardInterrupt"),
+        "pool" => is("KeyboardInterrupt"),
+        _ => false,
+    }
 }
 
 /// What kind of library code this is, for one that catches errors of the user's code.
 fn library_kind(place: &Place) -> &'static str {
-    let file = place.file.replace('\\', "/");
-    match place.function.as_str() {
-        _ if file.ends_with("/threading.py") => "thread",
-        "_WorkItem.run" if file.ends_with("/concurrent/futures/thread.py") => "pool",
-        "worker" if file.ends_with("/multiprocessing/pool.py") => "pool",
+    match place {
+        p if p.file.replace('\\', "/").ends_with("/threading.py") => "thread",
+        p if p.ends_process() => "process",
+        p if p.is_pool() => "pool",
         _ => "library",
     }
 }
@@ -354,7 +362,8 @@ fn reason(kind: &str, site: &str, handler: Option<&Handler>, logged: bool) -> St
         ("finally", _) => "dropped by a `finally` block (return/break/continue inside it)".into(),
         ("gather", _) => "returned as a result by `gather(return_exceptions=True)`".into(),
         ("future", _) => "returned by the future's `exception()`".into(),
-        ("callback", _) => "passed to this function, the `error_callback`".into(),
+        ("callback", _) => "passed to the pool's `error_callback`".into(),
+        ("process", _) => "killed its worker process; the program looked at its exit code".into(),
         ("task", _) if logged => "ended its asyncio task".into(),
         ("task", _) => return "ended its asyncio task; the rest of the program kept going".into(),
         _ if kind == "library" => return "caught inside library code (source not available)".into(),
@@ -367,6 +376,7 @@ fn reason(kind: &str, site: &str, handler: Option<&Handler>, logged: bool) -> St
     };
     match kind {
         "thread" => "killed its thread; the rest of the program kept going".into(),
+        "process" if site != "process" => "killed its worker process; the rest of the program kept going".into(),
         "pool" if !logged => "kept as the result of a pool task; nothing read it".into(),
         "library" => format!("caught inside library code: {judged}"),
         _ => judged,

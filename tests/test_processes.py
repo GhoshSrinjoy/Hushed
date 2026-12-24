@@ -1,6 +1,4 @@
-"""Processes the program starts: the report says what it did not see."""
-import multiprocessing
-import os
+"""Programs that the program starts: the report says what it did not see."""
 import sys
 import unittest
 
@@ -78,74 +76,6 @@ class SubprocessTests(unittest.TestCase):
                     self.assertIn("no swallowed errors found, but\n! `python job.py` ran 2 times and was not watched; "
                                   "started by script (app.py:", proc.stderr)
                     self.assertNotIn("✓", proc.stderr)
-
-
-class WorkerTests(unittest.TestCase):
-    def test_multiprocessing(self):
-        with Project(app="""\
-                import multiprocessing, sys
-                from concurrent.futures import ProcessPoolExecutor
-
-                def work(text):
-                    try:
-                        return int(text)
-                    except Exception:
-                        return 0
-
-                def process(context):
-                    child = context.Process(target=work, args=["x"])
-                    child.start()
-                    child.join()
-
-                def pool(context):
-                    with context.Pool(2) as pool:
-                        pool.map(work, "xyz")
-
-                def executor(context):
-                    with ProcessPoolExecutor(1, mp_context=context) as executor:
-                        executor.submit(work, "x").result()
-
-                if __name__ == "__main__":
-                    context = multiprocessing.get_context(sys.argv[1])
-                    process(context)
-                    pool(context)
-                    executor(context)
-                """) as p:
-            for method in multiprocessing.get_all_start_methods():
-                with self.subTest(method):
-                    proc = p.run("--exceptions-only", "app.py", method)
-                    self.assertEqual(proc.returncode, 0, proc.stderr)
-                    self.assertEqual(not_watched(p.report()), {("worker process", "process"): 1,
-                                                               ("worker process", "pool"): 2,
-                                                               ("worker process", "executor"): 1})
-                    self.assertIn("! 2 worker processes were not watched; started by pool (app.py:", proc.stderr)
-
-    @unittest.skipUnless(hasattr(os, "fork"), "needs os.fork")
-    def test_fork(self):
-        with Project(app="""\
-                import os
-
-                def work():
-                    try:
-                        int("x")
-                    except Exception:
-                        pass
-
-                child = os.fork()
-                work()
-                if child:
-                    os.waitpid(child, 0)
-                print("parent" if child else "child")
-                """) as p:
-            for how in "run", "python":
-                with self.subTest(how):
-                    if how == "python":
-                        p.write("app.py", "import hushed\n" + p.read("app.py"))
-                    proc = getattr(p, how)("app.py")
-                    self.assertEqual((proc.returncode, proc.stdout), (0, "child\nparent\n"), proc.stderr)
-                    self.assertEqual(proc.stderr.count("hushed: "), 1, proc.stderr)
-                    self.assertEqual(not_watched(p.report()), {("forked process", "<module>"): 1})
-                    self.assertEqual(p.report()["summary"]["hidden_errors"], 1)
 
 
 if __name__ == "__main__":

@@ -52,9 +52,25 @@ arguments from its frame. It doesn't replace or wrap anything.
 | `asyncio.gather`, a future's `exception()` and `set_exception()`, the results of `multiprocessing.pool` | which errors your code got as a value, and where |
 | the event loop's `default_exception_handler` | asyncio logged an error itself because nobody awaited its task |
 | `multiprocessing`'s `start()`, `subprocess.Popen` | the program started another process |
+| a `multiprocessing` process's `exitcode`, and the function that packs an error to send it to another process | whether anybody looked how a process ended, and where the error goes |
 
 They are found by their code object, so a function of yours with the same name isn't mistaken for one,
 and if a library changes, the worst case is that its handlers are judged by their source alone.
+
+## Other processes
+
+A process that `multiprocessing` starts, for `ProcessPoolExecutor`, `joblib` or the program itself, gets a
+small object along with its work. Unpickling it starts hushed there, whatever the start method. A forked
+child has hushed already, and starts with an empty record.
+
+These processes print nothing. Each of them writes what it recorded into a temporary folder that only you
+can read. The process that prints the report adds it all up and removes the folder. An error that a
+worker sends back with the result of a task is followed on from there, in the process that gets it.
+
+`with multiprocessing.Pool()` kills its workers once it has the results, so a worker can't wait until it
+is done. It writes down a new error at once, and counts and times before it sends a result and every now
+and then, as long as that takes a small part of its time. When a worker is killed after thousands of tiny
+tasks, the count of an error can miss the last few.
 
 ## The Rust engine
 
@@ -83,9 +99,8 @@ rounding error. `--exceptions-only` costs nothing measurable, because exceptions
 
 ## Limitations
 
-- Only the main process is watched. The report names the worker processes and Python programs of
-  yours that ran without it. A script started with `subprocess` can report its own errors with
-  `import hushed` as its first line.
+- Python programs started with `subprocess` aren't watched. The report names those that ran your code.
+  Such a script can report its own errors with `import hushed` as its first line.
 - With `import hushed`, code that ran before the import isn't watched. If the program ends with
   `os._exit()` or is killed, no report is printed, because `atexit` handlers don't run.
 - An error caught inside C code (for example `hasattr()`, or `getattr()` with a default) never

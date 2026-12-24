@@ -290,6 +290,63 @@ class PytestTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("x 3 errors were swallowed, 5 times in all (the tests passed)\n", text)
 
+    def test_worker_processes(self):
+        self.project.write("test_shop.py", """\
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
+            from multiprocessing.connection import Client, Listener
+
+            import pytest
+            from shop import price
+
+            def serve(address):
+                with Listener(address) as listener:
+                    while True:
+                        with listener.accept() as connection:
+                            text = connection.recv()
+                            if text is None:
+                                return
+                            connection.send(price(text))
+
+            @pytest.fixture(scope="module")
+            def server():
+                context = multiprocessing.get_context("spawn")
+                with Listener(("localhost", 0)) as free:
+                    address = free.address
+                process = context.Process(target=serve, args=[address])
+                process.start()
+
+                def ask(text):
+                    while True:
+                        try:
+                            with Client(address) as connection:
+                                connection.send(text)
+                                return text and connection.recv()
+                        except ConnectionRefusedError:   # it isn't there yet
+                            pass
+                yield ask
+                ask(None)
+                process.join()
+
+            def test_first(server):
+                assert server("1.5") == 1.5
+
+            def test_second(server):
+                assert server("two") == 0
+
+            def test_third(server):
+                assert server("three") == 0
+
+            def test_own_pool():
+                with ProcessPoolExecutor(1) as executor:
+                    assert executor.submit(price, "four").result() == 0
+            """)
+        report, text = self.report()
+        found = next(s for s in report["swallowed"] if s["caught"]["function"] == "price")
+        self.assertEqual((found["count"], found["tests"]), (3, [
+            "test_shop.py::test_second", "test_shop.py::test_third", "test_shop.py::test_own_pool"]))
+        self.assertEqual((report["processes"], report["not_watched"]), (3, []))
+
     @unittest.skipUnless(importlib.util.find_spec("xdist"), "needs pytest-xdist")
     def test_xdist(self):
         report, text = self.report("-n", "2")

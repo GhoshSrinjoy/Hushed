@@ -21,9 +21,12 @@ First release as `hushed`.
 - Errors in asyncio tasks and in the tasks of pools: one that ended a task whose result nobody read counts
   as swallowed. One that the code got as a value (`gather(return_exceptions=True)`, `future.exception()`,
   a pool's `error_callback`) is listed when nothing raised or logged it.
-- The report names the worker processes, forked children and Python subprocesses it did not see into,
-  instead of ending in "no swallowed errors". When it does end that way, it says how many files it
-  watched.
+- `multiprocessing` and `ProcessPoolExecutor` workers and forked children are watched as well, and what
+  happened there is in the same report. An error that ended a worker process counts as swallowed when
+  nothing looked at its exit code.
+- The report names the Python programs that ran your code and weren't watched, because `subprocess` started
+  them, instead of ending in "no swallowed errors". When it does end that way, it says how many files and
+  processes it watched.
 - `--include` watches any folder, also one in `site-packages`.
 - Accept errors you know about: `# hushed: ignore` on an `except` line (or `# hushed: ignore[OSError]`
   for some types only), or a baseline of everything swallowed today (`--write-baseline`, `--baseline`),

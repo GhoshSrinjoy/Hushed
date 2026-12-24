@@ -3,7 +3,8 @@
 //!
 //! The report is printed by an `atexit` handler. By then Python has printed the traceback of an
 //! uncaught exception (and left it in `sys.last_exc`); a `sys.exit()` code is remembered by the
-//! monitor. Only the main process reports: forked and `multiprocessing` children stay quiet.
+//! monitor. Only the main process reports: forked and `multiprocessing` children leave their records
+//! to it.
 
 use crate::baseline::Baseline;
 use crate::cli;
@@ -12,7 +13,6 @@ use crate::paths;
 use crate::report;
 use crate::tracer::Watch;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -42,6 +42,11 @@ impl Session {
         if self.done.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        if self.watch.in_fork() {
+            self.watch.monitor.get().end(py);
+            return Ok(());
+        }
+        wait_for_children(py);
         self.watch.stop(py);
         let mut result = RunResult::new(&self.target, self.watch.timing);
         result.seconds = self.started.elapsed().as_secs_f64();
@@ -64,7 +69,7 @@ impl Session {
     /// Stop watching without a report.
     fn cancel(&self, py: Python<'_>) {
         if !self.done.swap(true, Ordering::SeqCst) {
-            self.watch.stop(py);
+            self.watch.cancel(py);
         }
     }
 }
@@ -73,7 +78,7 @@ impl Session {
 /// program run.
 #[pyfunction]
 pub fn watch(py: Python<'_>) -> PyResult<()> {
-    if lock().is_some() || switched_off() || in_child(py).unwrap_or(false) {
+    if lock().is_some() || switched_off("HUSHED") || in_child(py).unwrap_or(false) {
         return Ok(());
     }
     if let Err(e) = start(py) {
@@ -117,6 +122,7 @@ fn start(py: Python<'_>) -> PyResult<()> {
         }
     }
     let watch = Watch::start(py, &roots, !flag("HUSHED_EXCEPTIONS_ONLY"))?;
+    watch.monitor.get().know_callers(py)?; // the program's own file has started already
     let session = Session {
         watch,
         target: target(py)?,
@@ -132,16 +138,7 @@ fn start(py: Python<'_>) -> PyResult<()> {
     let session = Bound::new(py, session)?;
     let registered = py
         .import("atexit")?
-        .call_method1("register", (session.getattr("report")?,))
-        .and_then(|_| {
-            let os = py.import("os")?;
-            if os.hasattr("register_at_fork")? {
-                let kwargs = PyDict::new(py);
-                kwargs.set_item("after_in_child", session.getattr("cancel")?)?;
-                os.call_method("register_at_fork", (), Some(&kwargs))?;
-            }
-            Ok(())
-        });
+        .call_method1("register", (session.getattr("report")?,));
     if let Err(e) = registered {
         session.get().cancel(py);
         return Err(e);
@@ -162,9 +159,29 @@ fn flag(name: &str) -> bool {
     setting(name).is_some_and(|v| !["0", "false", "no", "off"].contains(&v.trim().to_lowercase().as_str()))
 }
 
-/// `HUSHED=0` (or `false`, `no`, `off`) makes `import hushed` do nothing.
-fn switched_off() -> bool {
-    setting("HUSHED").is_some_and(|_| !flag("HUSHED"))
+/// `HUSHED=0` (or `false`, `no`, `off`) makes `import hushed` do nothing, and `HUSHED_WORKERS=0`
+/// leaves other processes alone.
+pub fn switched_off(name: &str) -> bool {
+    setting(name).is_some_and(|_| !flag(name))
+}
+
+/// When `multiprocessing` was imported before hushed, its own `atexit` handler hasn't run yet: it
+/// waits for the processes that are still running, or ends them if they are daemons.
+fn wait_for_children(py: Python<'_>) {
+    let wait = || -> PyResult<()> {
+        let modules = py.import("sys")?.getattr("modules")?;
+        if let Ok(process) = modules.get_item("multiprocessing.process") {
+            if process.call_method0("active_children")?.is_truthy()? {
+                modules
+                    .get_item("multiprocessing.util")?
+                    .call_method0("_exit_function")?;
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = wait() {
+        e.write_unraisable(py, None); // Ctrl+C, for one
+    }
 }
 
 /// A `multiprocessing` child: either re-importing the main script before it starts, or running.
