@@ -159,7 +159,7 @@ class PytestTests(unittest.TestCase):
     def test_does_nothing_unless_asked(self):
         code, out, _ = self.pytest()
         self.assertEqual((code, "hushed" in out), (0, False), out)
-        self.project.write("conftest.py", "import sys\n\ndef pytest_unconfigure():\n    assert 'hushed' not in sys.modules\n")
+        self.project.write("conftest.py", "import sys\n\ndef pytest_unconfigure():\n    assert not {'hushed', 'pytest_hushed.watching'} & set(sys.modules)\n")
         self.assertEqual(self.pytest()[0], 0)
 
     def test_fail(self):
