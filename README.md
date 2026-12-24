@@ -138,3 +138,5 @@ are in the docs.
 ## License
 
 MIT, see [LICENSE](https://github.com/GhoshSrinjoy/Hushed/blob/main/LICENSE).
+
+More of my work: [projects](https://ghoshsrinjoy.github.io/projects/) and [machine learning playgrounds](https://ghoshsrinjoy.github.io/spaces/) that run in your browser.
