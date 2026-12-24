@@ -1,6 +1,6 @@
 //! Library functions that say what became of an error when no exception event does: something
-//! formats its traceback, for example. They are recognised by their code object when they start,
-//! and their arguments are read from their frame. Nothing is patched.
+//! formats its traceback, or asyncio puts it in a list of results. They are recognised by their code
+//! object when they start, and their arguments are read from their frame. Nothing is patched.
 
 use pyo3::prelude::*;
 
@@ -11,12 +11,25 @@ pub enum Hook {
     Traceback,
     /// A logging library or error tracker is given an error, or takes the one being handled.
     Report,
+    /// `gather()` makes its future.
+    Gather,
+    /// One of the awaitables given to `gather()` is done.
+    GatherDone,
+    /// asyncio logs an error that nobody else took care of ("Task exception was never retrieved").
+    Complaint,
 }
 
 /// Functions known by module and name.
-const KNOWN: [(&str, &str, Hook); 2] = [
+const KNOWN: [(&str, &str, Hook); 5] = [
     ("traceback", "TracebackException.__init__", Hook::Traceback),
     ("rich.traceback", "Traceback.extract", Hook::Report),
+    ("asyncio.tasks", "_GatheringFuture.__init__", Hook::Gather),
+    ("asyncio.tasks", "gather.<locals>._done_callback", Hook::GatherDone),
+    (
+        "asyncio.base_events",
+        "BaseEventLoop.default_exception_handler",
+        Hook::Complaint,
+    ),
 ];
 /// Library functions that do this whatever library they are in.
 const REPORTERS: [&str; 3] = ["capture_exception", "format_exception", "print_exception"];
@@ -38,15 +51,25 @@ pub fn find(code: &Bound<'_, PyAny>) -> Option<Hook> {
     (reports && !is_function(code, "traceback", &qualname)).then_some(Hook::Report)
 }
 
-/// Is this the code of the function with this name in this module?
+/// Is this the code of the function with this qualified name in this module?
 fn is_function(code: &Bound<'_, PyAny>, module: &str, name: &str) -> bool {
-    let function = || {
+    let check = || -> PyResult<bool> {
         let modules = code.py().import("sys")?.getattr("modules")?;
         let mut found = modules.get_item(module)?;
-        for part in name.split('.') {
+        let (outer, inner) = match name.split_once(".<locals>.") {
+            Some((outer, _)) => (outer, true),
+            None => (name, false),
+        };
+        for part in outer.split('.') {
             found = found.getattr(part)?;
         }
-        found.getattr("__code__")
+        let found = found.getattr("__code__")?;
+        if !inner {
+            return Ok(found.is(code));
+        }
+        // a nested function's code is one of the constants of the function around it
+        let mut constants = found.getattr("co_consts")?.try_iter()?;
+        Ok(constants.any(|c| c.is_ok_and(|c| c.is(code))))
     };
-    function().is_ok_and(|c| c.is(code))
+    check().unwrap_or(false)
 }

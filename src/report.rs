@@ -111,6 +111,7 @@ fn ansi(style: &str) -> &'static str {
         "cyan" => "36",
         "bold red" => "1;31",
         "bold green" => "1;32",
+        "bold yellow" => "1;33",
         _ => "0",
     }
 }
@@ -172,12 +173,17 @@ pub fn print_run(py: Python<'_>, result: &RunResult, show_all: bool, top: usize,
 
     let (hidden, visible): (Vec<&Swallowed>, Vec<&Swallowed>) = result.swallowed.iter().partition(|s| s.hidden);
     let (accepted, handled): (Vec<&Swallowed>, Vec<&Swallowed>) = visible.iter().partition(|s| s.accepted.is_some());
+    let (in_results, handled): (Vec<&Swallowed>, Vec<&Swallowed>) = handled.iter().partition(|s| s.in_results());
     let looked_fine = result.status == "ok" || (result.status == "exit" && result.exit_code == 0);
     out.blank();
     if hidden.is_empty() {
         let tick = out.sym("✓", "+");
         let new = if accepted.is_empty() { "" } else { "new " };
-        out.line(vec![seg(format!("{tick} no {new}swallowed errors"), "bold green")]);
+        out.line(vec![if in_results.is_empty() {
+            seg(format!("{tick} no {new}swallowed errors"), "bold green")
+        } else {
+            seg(format!("no {new}swallowed errors found, but"), "bold")
+        }]);
     } else {
         let headline = format!("{} {}", out.sym("✗", "x"), how_many(&hidden, "swallowed"));
         out.line(vec![
@@ -185,6 +191,13 @@ pub fn print_run(py: Python<'_>, result: &RunResult, show_all: bool, top: usize,
             seg(if looked_fine { " (the run looked fine)" } else { "" }, "red"),
         ]);
         for s in &hidden {
+            swallowed(&mut out, s);
+        }
+    }
+    if !in_results.is_empty() {
+        let what = "returned by gather() and never raised or logged";
+        out.line(vec![seg(format!("! {}", how_many(&in_results, what)), "bold yellow")]);
+        for s in &in_results {
             swallowed(&mut out, s);
         }
     }
@@ -330,8 +343,9 @@ fn swallowed(out: &mut Out, s: &Swallowed) {
             s.raised.function, s.raised.file, s.raised.line
         )),
     ]);
+    let last = if s.kind == "task" { "left  " } else { "caught" }; // nothing caught it there
     out.line(vec![
-        seg("      caught  ", "dim"),
+        seg(format!("      {last}  "), "dim"),
         plain(format!(
             "{:<width$}  {}:{}",
             s.caught.function, s.caught.file, s.caught.line
@@ -489,11 +503,17 @@ pub fn run_json(result: &RunResult) -> Value {
     };
     let hidden = total(|s| s.hidden);
     let accepted = total(|s| s.accepted.is_some());
-    let on_purpose = total(|s| !s.hidden && s.accepted.is_none());
+    let in_results = total(Swallowed::in_results);
+    let on_purpose = total(|s| !s.hidden && s.accepted.is_none() && !s.in_results());
     if let Value::Object(map) = &mut run {
         map.insert(
             "summary".into(),
-            json!({"hidden_errors": hidden, "accepted": accepted, "caught_on_purpose": on_purpose}),
+            json!({
+                "hidden_errors": hidden,
+                "returned_by_gather": in_results,
+                "accepted": accepted,
+                "caught_on_purpose": on_purpose,
+            }),
         );
     }
     json!({"tool": "hushed", "version": VERSION, "run": run})

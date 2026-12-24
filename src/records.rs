@@ -11,6 +11,17 @@ pub struct Place {
     pub function: String,
 }
 
+/// What stopped an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Stop {
+    /// A handler: `except`, `finally`, or the end of a `with` block.
+    Handler,
+    /// The end of its asyncio task. `caught` is the last line it passed there.
+    Task,
+    /// `gather(return_exceptions=True)`, which returned it as a result. `caught` is that call.
+    Gather,
+}
+
 /// Errors of one type, raised and caught at the same places, after which the run went on.
 #[derive(Clone, Debug)]
 pub struct Caught {
@@ -20,6 +31,7 @@ pub struct Caught {
     pub count: u64,
     pub logged: bool, // was its traceback logged or printed (at least once)?
     pub raised: Place,
+    pub stop: Stop,
     pub caught: Place,
     pub source: Option<String>, // the file to read the handler's source from, when there is one
 }

@@ -19,8 +19,9 @@ It listens to these events:
 | `EXCEPTION_HANDLED` | an exception landing in a handler |
 | `RERAISE` | a handler (or `finally`, or a `with` exit) passing the exception on |
 
-An exception is swallowed if it lands in a handler and isn't raised again before it's forgotten.
-hushed then reads the source of whatever caught it (see [the rules](report.md#when-an-error-counts-as-swallowed)).
+An exception is swallowed if it lands in a handler and isn't raised again before it's forgotten, or if
+the last function it left was the coroutine of an asyncio task: asyncio catches it there in C code,
+which causes no event. hushed then reads the source of whatever caught it (see [the rules](report.md#when-an-error-counts-as-swallowed)).
 
 ## Never holding on to an exception
 
@@ -45,6 +46,9 @@ arguments from its frame. It doesn't replace or wrap anything.
 | --- | --- |
 | `traceback.TracebackException` | the traceback is being formatted: by `logging`, `traceback.print_exc()`, `unittest`, ... |
 | `capture_exception`, `format_exception` and `print_exception` in any library, and `rich.traceback.Traceback.extract` | an error tracker or a logging library has the error |
+
+| `asyncio.gather` | which errors it returned as results, and where it was called |
+| the event loop's `default_exception_handler` | asyncio logged an error itself because nobody awaited its task |
 
 They are found by their code object, so a function of yours with the same name isn't mistaken for one,
 and if a library changes, the worst case is that its handlers are judged by their source alone.
@@ -81,8 +85,6 @@ rounding error. `--exceptions-only` costs nothing measurable, because exceptions
   `os._exit()` or is killed, no report is printed, because `atexit` handlers don't run.
 - An error caught inside C code (for example `hasattr()`, or `getattr()` with a default) never
   reaches a Python handler, so hushed can't see it.
-- With Python's default C implementation of asyncio, an error stored in a task that is never
-  awaited is invisible to hushed. asyncio itself logs those as "Task exception was never retrieved".
 - hushed uses `sys.monitoring` tool id 3, or 4 if 3 is taken. If something else in the process
   uses both, `hushed run` stops with an error, and `import hushed` prints a warning and lets the
   program run unwatched.

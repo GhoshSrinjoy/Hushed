@@ -2,7 +2,7 @@
 
 ## Reading `hushed run`
 
-The report has up to five parts, written to stderr after the script ends.
+The report has up to six parts, written to stderr after the script ends.
 
 **Status line.** One of:
 
@@ -30,6 +30,10 @@ outside hushed would have shown a problem. Each entry looks like this:
   from C code (`int("x")`, `json.loads(...)`), it's the line in your code that made the call.
 - **caught** is the `except` clause that actually matched. Python itself reports the first clause
   of a `try`, so hushed works out which clause applies from the exception's class.
+
+**Returned by `gather()`.** Errors that `asyncio.gather(..., return_exceptions=True)` returned like
+results, and that nothing raised or logged after that. hushed can't tell whether the code looked at
+them, so it lists them without counting them as swallowed.
 
 **Caught on purpose.** Errors that were expected or handled visibly (caught by a handler for a
 specific type, logged with a traceback, or suppressed), counted on one line. Use `--all` to list
@@ -67,12 +71,20 @@ file, not a hidden failure.
 | a `finally` block that runs `return`, `break` or `continue` (which discards the error) | dropped by a `finally` block | swallowed |
 | a `with` block whose context manager suppressed it (`contextlib.suppress`, ...) | suppressed by a `with` block | caught on purpose, except `suppress` [with `--strict`](#strict) |
 | the thread machinery: the error ended a thread while the rest of the program kept going | killed its thread | swallowed |
+| asyncio: the error ended a task, and nothing awaited the task or logged the error | ended its asyncio task | swallowed |
+| `asyncio.gather(..., return_exceptions=True)` | returned as a result by `gather(return_exceptions=True)` | returned by `gather()`, or swallowed [with `--strict`](#strict); caught on purpose if the code then raised or logged it |
 | library code: the standard library, a framework, `concurrent.futures`, ... | caught inside library code, then why | by the same rules, read from the library's source |
 
 Handlers in library code are judged like yours. A thread pool that catches a task's error with
 `except BaseException` and stores it in a future nobody reads has swallowed it. `Mapping.get()`
 catching your `__getitem__`'s `KeyError` has not. When a library's source can't be read, the error
 is listed as caught on purpose.
+
+An error in a task is often invisible: with `asyncio.create_task(sync())` and no `await`, asyncio at
+best prints "Task exception was never retrieved", when it gets around to deleting the task. The same
+goes for the second error in `await asyncio.gather(a(), b())`, which only raises the first. These have
+no `except` block, so the report shows the last line the error passed as **left** instead of
+**caught**.
 
 ### Logged by something else
 
@@ -116,7 +128,8 @@ code
 
 - ignored it silently: the handler only skips it or goes on with an empty value, as in the first row of
   the table above, or
-- dropped it with `contextlib.suppress`.
+- dropped it with `contextlib.suppress`, or
+- got it as a result from `asyncio.gather(..., return_exceptions=True)` and never raised or logged it.
 
 A handler that does anything about the error still counts as on purpose: it logs or prints it, returns
 or assigns a real default, or returns `False` (that is how a check says no). Library code is judged as
@@ -141,7 +154,8 @@ except Exception:  # hushed: ignore[OSError]
   fine here, but a broken one still shows up. Separate several types with commas.
 - `# hushed: ignore` accepts every error.
 - It can follow another comment: `# noqa: BLE001  # hushed: ignore`.
-- It works on an `except` clause and on the `return` of a `finally` block that drops an error.
+- It works on an `except` clause, on the `return` of a `finally` block that drops an error, on a call to
+  `gather()`, and on the line where an error left its asyncio task.
   `hushed analyze` leaves out `except` blocks that accept every error.
 
 **Everything there is today: a baseline.** Write the errors of one run to a file, commit it, and only
@@ -203,6 +217,7 @@ With `-v` the report also lists the `print()` calls and the assigned variable na
         "caught": {"file": "pipeline.py", "line": 33, "function": "price"},
         "kind": "except",
         "hidden": true,
+        "logged": false,
         "accepted": null,
         "handler": {
           "line": 33, "scope": "price", "catches": "Exception", "broad": true,
@@ -214,7 +229,7 @@ With `-v` the report also lists the `print()` calls and the assigned variable na
     "functions": [{"function": "main", "file": "pipeline.py", "line": 38, "calls": 1, "seconds": 0.0004}],
     "never_ran": [],
     "files": ["pipeline.py"],
-    "summary": {"hidden_errors": 3, "accepted": 0, "caught_on_purpose": 0}
+    "summary": {"hidden_errors": 3, "returned_by_gather": 0, "accepted": 0, "caught_on_purpose": 0}
   }
 }
 ```
@@ -226,12 +241,14 @@ With `-v` the report also lists the `print()` calls and the assigned variable na
 | `timing` | `false` with `--exceptions-only`; `functions` and `never_ran` are then empty |
 | `never_ran` | functions that never ran, in the script's own file (in every watched file with `--all`) |
 | `error`, `error_at` | for a crash: the error, and where in your code it was raised |
-| `swallowed[].kind` | `"except"`, `"with"`, `"finally"`, `"thread"`, `"library"`, or `"unknown"` when the source couldn't be read |
+| `swallowed[].kind` | `"except"`, `"with"`, `"finally"`, `"thread"`, `"task"`, `"gather"`, `"library"`, or `"unknown"` when the source couldn't be read |
+| `swallowed[].caught` | what stopped the error; for a `"task"` the last line it passed, for `"gather"` the call |
 | `swallowed[].hidden` | `true` for swallowed errors, `false` for errors that were accepted or caught on purpose |
+| `swallowed[].logged` | `true` if its traceback was logged or printed at least once |
 | `swallowed[].accepted` | `"comment"` or `"baseline"` for an accepted error, else `null` |
 | `swallowed[].handler` | the `except` clause that caught it (also in library code); `verdict`, what its own code does, is one of `ignored`, `printed`, `logged-message`, `logged`, `fallback`, `reraised`, and `accepts` lists the types its `# hushed: ignore` comment names (`"*"` for all) |
 | `files` | the watched files that ran code |
-| `summary` | how many errors were swallowed (`hidden_errors`), accepted, and caught on purpose |
+| `summary` | how many errors were swallowed (`hidden_errors`), returned by `gather()` and never raised or logged, accepted, and caught on purpose |
 
 Locations use paths relative to the watched folder. Times are in seconds.
 

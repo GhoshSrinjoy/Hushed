@@ -27,7 +27,7 @@ hushed run --all job.py --verbose     # --all is for hushed, --verbose is for jo
 | `--all` | Also list errors that were caught on purpose (without it they are only counted), and the functions that never ran in every watched file, not only in the script itself. |
 | `--exceptions-only` | Skip timing. The script runs at full speed, and only swallowed errors are reported. |
 | `--fail-on-swallowed` | Exit with code 3 if the script succeeded but errors were swallowed. Meant for CI. |
-| `--strict` | Also count errors that a handler for a specific type silently ignored ([more](report.md#strict)). |
+| `--strict` | Also count errors that a handler for a specific type silently ignored, or that `gather()` returned as a result ([more](report.md#strict)). |
 | `--baseline FILE` | Accept the errors listed in `FILE`, so only new ones count as swallowed ([more](report.md#accepting-errors-you-know-about)). |
 | `--write-baseline FILE` | List the errors swallowed in this run in `FILE`, to use with `--baseline`. The exit code is the script's own. |
 | `--json FILE` | Also write the full report to `FILE` as JSON ([format](report.md#json-format)). |

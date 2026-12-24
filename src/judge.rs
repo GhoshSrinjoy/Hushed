@@ -2,7 +2,7 @@
 
 use crate::baseline::Baseline;
 use crate::paths::{self, Roots};
-use crate::records::{Caught, Place, Records};
+use crate::records::{Caught, Place, Records, Stop};
 use crate::source::{self, Handler, Parsed, Site};
 use serde::Serialize;
 use std::cmp::Reverse;
@@ -25,8 +25,9 @@ pub struct Swallowed {
     pub count: u64,
     pub raised: Location,
     pub caught: Location,
-    pub kind: &'static str, // "except", "with", "finally", "thread", "library" or "unknown"
+    pub kind: &'static str, // "except", "with", "finally", "thread", "task", "gather", "library" or "unknown"
     pub hidden: bool,       // true: the error vanished; false: accepted, or caught on purpose and handled visibly
+    pub logged: bool,       // its traceback was logged or printed, by whatever function
     pub accepted: Option<&'static str>, // what accepted an error that vanished: "comment" or "baseline"
     pub handler: Option<Handler>,
     pub reason: String,
@@ -54,6 +55,14 @@ pub struct RunResult {
     pub functions: Vec<FunctionStats>,
     pub never_ran: Vec<Location>,
     pub files: Vec<String>,
+}
+
+impl Swallowed {
+    /// `gather(return_exceptions=True)` returned the error as a result, and that was the last that
+    /// was seen of it. The program may have looked at it or not.
+    pub fn in_results(&self) -> bool {
+        self.kind == "gather" && !self.hidden && !self.logged && self.accepted.is_none()
+    }
 }
 
 impl RunResult {
@@ -184,7 +193,10 @@ impl<'r> Judge<'r> {
         let bases: HashSet<&str> = c.bases.iter().map(String::as_str).collect();
         let strict = self.rules.strict && mine;
         let parsed = c.source.as_ref().and_then(|path| self.parsed(path, strict));
-        let (site, hidden, handler) = match parsed.map(|p| p.catch_site(c.caught.line, &bases)) {
+        let site = parsed.map(|p| p.catch_site(c.caught.line, &bases));
+        let (site, hidden, handler) = match site.filter(|_| c.stop == Stop::Handler) {
+            _ if c.stop == Stop::Task => ("task", true, None),
+            _ if c.stop == Stop::Gather => ("gather", strict, None),
             Some(Site::Finally) => ("finally", true, None),
             Some(Site::With { suppress }) => ("with", strict && suppress, None),
             Some(Site::Except(h)) => (
@@ -194,7 +206,7 @@ impl<'r> Judge<'r> {
             ),
             _ => ("unknown", false, None),
         };
-        let kind = if mine {
+        let kind = if mine || c.stop != Stop::Handler {
             site
         } else if Path::new(&c.caught.file)
             .file_name()
@@ -224,17 +236,18 @@ impl<'r> Judge<'r> {
             caught,
             kind,
             hidden,
+            logged,
             accepted: None,
             handler,
         };
-        if hidden {
+        if hidden || swallowed.in_results() {
             let baseline = self.rules.baseline.as_ref();
             swallowed.accepted = if mine && ignored {
                 Some("comment")
             } else {
                 baseline.filter(|b| b.accepts(&swallowed)).map(|_| "baseline")
             };
-            swallowed.hidden = swallowed.accepted.is_none();
+            swallowed.hidden = hidden && swallowed.accepted.is_none();
         }
         swallowed
     }
@@ -264,8 +277,16 @@ fn reason(kind: &str, site: &str, handler: Option<&Handler>, logged: bool) -> St
         ("except", Some(h)) => format!("`{}` {}", h.clause, source::verdict_text(h.verdict)),
         ("with", _) => "suppressed by a `with` block".into(),
         ("finally", _) => "dropped by a `finally` block (return/break/continue inside it)".into(),
+        ("gather", _) => "returned as a result by `gather(return_exceptions=True)`".into(),
+        ("task", _) if logged => "ended its asyncio task".into(),
+        ("task", _) => return "ended its asyncio task; the rest of the program kept going".into(),
         _ if kind == "library" => return "caught inside library code (source not available)".into(),
         _ => "caught (source not available)".into(),
+    };
+    let judged = match site {
+        "except" => judged,
+        _ if logged => format!("{judged}; logged with traceback"),
+        _ => judged,
     };
     match kind {
         "thread" => "killed its thread; the rest of the program kept going".into(),
