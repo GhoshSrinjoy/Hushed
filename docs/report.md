@@ -62,6 +62,7 @@ file, not a hidden failure.
 | a broad `except` that does anything else (returns a default, appends to a list, ...) | took a fallback path | swallowed |
 | any of these for specific exception types (`except KeyError: value = default`) | the same words | caught on purpose, except [with `--strict`](#strict) |
 | an `except` that calls `.exception()`, passes `exc_info=...`, or uses `traceback.print_exc()` / `format_exc()` / `print_exception()` / `format_exception()` or `capture_exception()` | logged with traceback | caught on purpose |
+| any handler, when a function it called logged or printed the traceback ([more](#logged-by-something-else)) | logged with traceback | caught on purpose |
 | an `except` with a `raise` that didn't run this time | did not reach its `raise` this time | swallowed if the clause is broad |
 | a `finally` block that runs `return`, `break` or `continue` (which discards the error) | dropped by a `finally` block | swallowed |
 | a `with` block whose context manager suppressed it (`contextlib.suppress`, ...) | suppressed by a `with` block | caught on purpose, except `suppress` [with `--strict`](#strict) |
@@ -73,7 +74,23 @@ Handlers in library code are judged like yours. A thread pool that catches a tas
 catching your `__getitem__`'s `KeyError` has not. When a library's source can't be read, the error
 is listed as caught on purpose.
 
-These are never reported:
+### Logged by something else
+
+A handler often leaves the logging to a helper, and in a web framework or a test runner the handler
+isn't even yours:
+
+```python
+except Exception as e:
+    report_problem(e)               # calls log.error(..., exc_info=e) somewhere
+```
+
+So hushed also looks at what happened. An error counts as logged when its traceback was written by
+`logging`, `traceback`, `rich` or `loguru`, or when it was handed to an error tracker's
+`capture_exception()`, whichever function did that and also if it was later: after a loop that
+collected the errors, for example. A log message that wasn't written, because its level is switched
+off, doesn't count.
+
+### Never reported
 
 - an error that is re-raised, or turned into another error (`raise NewError(...) from e`): it is
   still visible, and the new error is followed instead. If a library turned your error into its own
@@ -212,7 +229,7 @@ With `-v` the report also lists the `print()` calls and the assigned variable na
 | `swallowed[].kind` | `"except"`, `"with"`, `"finally"`, `"thread"`, `"library"`, or `"unknown"` when the source couldn't be read |
 | `swallowed[].hidden` | `true` for swallowed errors, `false` for errors that were accepted or caught on purpose |
 | `swallowed[].accepted` | `"comment"` or `"baseline"` for an accepted error, else `null` |
-| `swallowed[].handler` | the `except` clause that caught it (also in library code); `verdict` is one of `ignored`, `printed`, `logged-message`, `logged`, `fallback`, `reraised`, and `accepts` lists the types its `# hushed: ignore` comment names (`"*"` for all) |
+| `swallowed[].handler` | the `except` clause that caught it (also in library code); `verdict`, what its own code does, is one of `ignored`, `printed`, `logged-message`, `logged`, `fallback`, `reraised`, and `accepts` lists the types its `# hushed: ignore` comment names (`"*"` for all) |
 | `files` | the watched files that ran code |
 | `summary` | how many errors were swallowed (`hidden_errors`), accepted, and caught on purpose |
 

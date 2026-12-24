@@ -84,6 +84,35 @@ class ChainTests(unittest.TestCase):
             raised_in_a_group()
             """)), {("raised_from_the_chain", "RuntimeError"): 1})
 
+    def test_raised_again_with_another_traceback(self):
+        got = report("""\
+            def fail():
+                int("x")
+
+            def shorter():
+                try:
+                    fail()
+                except Exception as e:
+                    raise e.with_traceback(None)
+
+            def handles_it():
+                try:
+                    shorter()
+                except ValueError as e:
+                    return str(e)
+
+            def drops_it():
+                try:
+                    shorter()
+                except Exception:
+                    pass
+
+            handles_it()
+            drops_it()
+            """)
+        self.assertEqual(hidden(got), {("drops_it", "ValueError"): 1})
+        self.assertEqual([s["raised"]["function"] for s in got["swallowed"]], ["fail", "fail"])
+
     def test_a_library_that_turns_it_into_another_error(self):
         plugins = """\
             class PluginError(Exception):

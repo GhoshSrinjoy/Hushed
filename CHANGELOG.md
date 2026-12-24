@@ -16,6 +16,8 @@ First release as `hushed`.
 - `--strict` also counts an error that a handler for a specific type silently ignored
   (`except ConnectionError: return None`) or `contextlib.suppress` dropped. `hushed analyze --strict`
   lists such handlers.
+- An error counts as logged when its traceback was really written, also when a helper, a framework
+  (Flask, `unittest`, ...) or an error tracker did it for the handler.
 - Accept errors you know about: `# hushed: ignore` on an `except` line (or `# hushed: ignore[OSError]`
   for some types only), or a baseline of everything swallowed today (`--write-baseline`, `--baseline`),
   so that only new errors count.

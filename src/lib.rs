@@ -5,6 +5,7 @@
 mod auto;
 mod baseline;
 mod cli;
+mod hooks;
 mod judge;
 mod monitor;
 mod paths;

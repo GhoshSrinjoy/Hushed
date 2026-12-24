@@ -194,11 +194,6 @@ impl<'r> Judge<'r> {
             ),
             _ => ("unknown", false, None),
         };
-        let ignored = match (&handler, parsed) {
-            (Some(h), _) => source::accepts(&h.accepts, &bases),
-            (None, Some(p)) => source::accepts(p.ignored_at(c.caught.line), &bases),
-            _ => false,
-        };
         let kind = if mine {
             site
         } else if Path::new(&c.caught.file)
@@ -209,6 +204,14 @@ impl<'r> Judge<'r> {
         } else {
             "library"
         };
+        // Python prints the traceback of an error that kills a thread, but the program goes on
+        let logged = c.logged && kind != "thread";
+        let hidden = hidden && !logged;
+        let ignored = match (&handler, parsed) {
+            (Some(h), _) => source::accepts(&h.accepts, &bases),
+            (None, Some(p)) => source::accepts(p.ignored_at(c.caught.line), &bases),
+            _ => false,
+        };
         if let Some(h) = &handler {
             caught.line = h.line; // the clause that matched, not the first clause of the try
         }
@@ -216,7 +219,7 @@ impl<'r> Judge<'r> {
             exc_type: c.exc_type.clone(),
             message: c.message.clone(),
             count: c.count,
-            reason: reason(kind, site, handler.as_ref()),
+            reason: reason(kind, site, handler.as_ref(), logged),
             raised,
             caught,
             kind,
@@ -252,9 +255,11 @@ impl<'r> Judge<'r> {
     }
 }
 
-/// Why the error counts as swallowed or not. `site` is what caught it, read from the source.
-fn reason(kind: &str, site: &str, handler: Option<&Handler>) -> String {
+/// Why the error counts as swallowed or not. `site` is what caught it, read from the source;
+/// `logged` is what was seen to happen, by whatever function the handler called.
+fn reason(kind: &str, site: &str, handler: Option<&Handler>, logged: bool) -> String {
     let judged = match (site, handler) {
+        ("except", Some(h)) if logged => format!("`{}` {}", h.clause, source::verdict_text("logged")),
         ("except", Some(h)) if h.verdict == "reraised" => format!("`{}` did not reach its `raise` this time", h.clause),
         ("except", Some(h)) => format!("`{}` {}", h.clause, source::verdict_text(h.verdict)),
         ("with", _) => "suppressed by a `with` block".into(),

@@ -18,6 +18,7 @@ pub struct Caught {
     pub bases: Vec<String>, // all classes of what was caught: this error, or what a library made of it
     pub message: String,    // of the first one
     pub count: u64,
+    pub logged: bool, // was its traceback logged or printed (at least once)?
     pub raised: Place,
     pub caught: Place,
     pub source: Option<String>, // the file to read the handler's source from, when there is one

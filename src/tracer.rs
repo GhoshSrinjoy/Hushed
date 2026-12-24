@@ -12,13 +12,13 @@ use pyo3::PyTypeInfo;
 use std::path::Path;
 use std::time::Instant;
 
-const HOOKS: [(&str, &str); 3] = [
+const HOOKS: [(&str, &str); 4] = [
+    ("PY_START", "on_start"),
     ("RAISE", "on_raise"),
     ("EXCEPTION_HANDLED", "on_handled"),
     ("RERAISE", "on_reraise"),
 ];
-const TIMING_HOOKS: [(&str, &str); 6] = [
-    ("PY_START", "on_start"),
+const TIMING_HOOKS: [(&str, &str); 5] = [
     ("PY_RESUME", "on_resume"),
     ("PY_THROW", "on_throw"),
     ("PY_RETURN", "on_leave"),
@@ -63,6 +63,7 @@ impl Watch {
             py,
             Monitor::new(
                 Roots::new(roots, &skip_dirs(py)?),
+                timing,
                 mon.getattr("DISABLE")?.unbind(),
                 control_flow.into_any().unbind(),
             ),

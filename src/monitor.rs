@@ -5,11 +5,13 @@
 //! (`str(exc)`) is only ever called without holding the state lock, because running Python
 //! code may switch threads.
 
+use crate::hooks::{self, Hook};
 use crate::paths::Roots;
 use crate::records::{Caught, Place, Ran, Records};
-use pyo3::exceptions::{PyBaseExceptionGroup, PySystemExit};
+use pyo3::exceptions::{PyBaseException, PyBaseExceptionGroup, PySystemExit};
 use pyo3::intern;
 use pyo3::prelude::*;
+use pyo3::types::PyTuple;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
@@ -47,8 +49,22 @@ struct Settled {
     raised: (Py<PyAny>, u32),
     caught: (Py<PyAny>, u32),
     caught_type: Py<PyAny>,
+    tally: Tally,
+}
+
+#[derive(Clone, Default)]
+struct Tally {
     count: u64,
-    message: String,
+    message: String, // of the first one
+    logged: bool,
+}
+
+/// What a code object is to hushed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Mine,
+    Library,
+    Hook(Hook),
 }
 
 #[derive(Default)]
@@ -74,6 +90,7 @@ struct Pending {
     fate: Fate,
     behind: Vec<(usize, u64)>, // the followed exceptions that led to it: address and seq
     message: Option<String>,
+    logged: bool, // has something printed or logged its traceback?
     seq: u64,
 }
 
@@ -90,13 +107,13 @@ impl Pending {
 
 #[derive(Default)]
 struct State {
-    codes: FxHashMap<Key, (Py<PyAny>, bool)>,
+    codes: FxHashMap<Key, (Py<PyAny>, Kind)>,
     kept: FxHashMap<Key, Py<PyAny>>, // other objects referred to by address
     calls: FxHashMap<Key, u64>,
     spent: FxHashMap<Key, f64>,
     threads: FxHashMap<u64, Frames>,
     pending: FxHashMap<usize, Pending>,
-    settled: FxHashMap<SwallowKey, (u64, String)>, // -> (count, first message)
+    settled: FxHashMap<SwallowKey, Tally>,
     seq: u64,
     exit: Option<(usize, Py<PyAny>)>, // a SystemExit on its way out: its address and its code
 }
@@ -142,11 +159,15 @@ impl State {
     fn settle(&mut self, key: usize) {
         let Some(p) = self.pending.remove(&key) else { return };
         if let (Fate::Caught { at, as_type }, true) = (p.fate, p.mine) {
-            let entry = self
+            let tally = self
                 .settled
                 .entry((p.exc_type, p.raised, at, as_type))
-                .or_insert_with(|| (0, p.message.unwrap_or_default()));
-            entry.0 += 1;
+                .or_insert_with(|| Tally {
+                    message: p.message.unwrap_or_default(),
+                    ..Tally::default()
+                });
+            tally.count += 1;
+            tally.logged |= p.logged;
         }
     }
 
@@ -230,15 +251,17 @@ pub fn message(exc: &Bound<'_, PyAny>) -> String {
 #[pyclass(frozen, module = "hushed._native")]
 pub struct Monitor {
     roots: Roots,
+    timing: bool,
     disable: Py<PyAny>,
     control_flow: Py<PyAny>,
     state: Mutex<State>,
 }
 
 impl Monitor {
-    pub fn new(roots: Roots, disable: Py<PyAny>, control_flow: Py<PyAny>) -> Self {
+    pub fn new(roots: Roots, timing: bool, disable: Py<PyAny>, control_flow: Py<PyAny>) -> Self {
         Monitor {
             roots,
+            timing,
             disable,
             control_flow,
             state: Mutex::new(State::default()),
@@ -249,20 +272,35 @@ impl Monitor {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn is_mine(&self, code: &Bound<'_, PyAny>) -> bool {
+    fn kind(&self, code: &Bound<'_, PyAny>, remember: impl Fn(Kind) -> bool) -> Kind {
         let key = code.as_ptr() as Key;
-        if let Some(&(_, mine)) = self.state().codes.get(&key) {
-            return mine;
+        if let Some(&(_, kind)) = self.state().codes.get(&key) {
+            return kind;
         }
-        let mine = code
-            .getattr(intern!(code.py(), "co_filename"))
+        let file = code.getattr(intern!(code.py(), "co_filename"));
+        let kind = if file
             .and_then(|f| f.extract::<String>())
-            .is_ok_and(|f| self.roots.is_mine(&f));
-        self.state()
-            .codes
-            .entry(key)
-            .or_insert_with(|| (code.clone().unbind(), mine));
-        mine
+            .is_ok_and(|f| self.roots.is_mine(&f))
+        {
+            Kind::Mine
+        } else {
+            hooks::find(code).map_or(Kind::Library, Kind::Hook)
+        };
+        if remember(kind) {
+            let mut st = self.state();
+            st.codes.entry(key).or_insert_with(|| (code.clone().unbind(), kind));
+        }
+        kind
+    }
+
+    fn is_mine(&self, code: &Bound<'_, PyAny>) -> bool {
+        self.kind(code, |_| true) == Kind::Mine
+    }
+
+    /// For events that are switched off in library code: they come only once from there, so its
+    /// code objects don't have to be remembered, which would keep them alive.
+    fn kind_once(&self, code: &Bound<'_, PyAny>) -> Kind {
+        self.kind(code, |kind| kind != Kind::Library)
     }
 
     fn is_control_flow(&self, exc: &Bound<'_, PyAny>) -> bool {
@@ -321,6 +359,7 @@ impl Monitor {
             fate: Fate::Flying,
             behind,
             message: None,
+            logged: false,
             seq: 0,
         };
         st.follow(key, new);
@@ -366,6 +405,63 @@ impl Monitor {
         }
     }
 
+    /// A function from `hooks` has started. Reading its arguments must never disturb the program.
+    fn hooked(&self, py: Python<'_>, hook: Hook) {
+        if !self.state().pending.is_empty() {
+            let _ = self.notice(py, hook);
+        }
+    }
+
+    fn notice(&self, py: Python<'_>, hook: Hook) -> PyResult<()> {
+        let frame = py.import("sys")?.call_method1("_getframe", (0,))?;
+        let args = frame.getattr("f_locals")?;
+        match hook {
+            Hook::Traceback => {
+                if !args.get_item("exc_traceback")?.is_none() {
+                    self.logged(&args.get_item("exc_value")?);
+                }
+            }
+            Hook::Report => {
+                let mut given = false;
+                for arg in args.call_method0("values")?.try_iter()? {
+                    let arg = arg?;
+                    let exc = match arg.cast::<PyTuple>() {
+                        Ok(info) if info.len() == 3 => info.get_item(1)?, // what sys.exc_info() returns
+                        _ => arg,
+                    };
+                    if exc.is_instance_of::<PyBaseException>() {
+                        given = true;
+                        if traceback(&exc).is_some() {
+                            self.logged(&exc);
+                        }
+                    }
+                }
+                let handled = py.import("sys")?.call_method0("exception")?;
+                if !given && !handled.is_none() {
+                    self.logged(&handled);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Someone gets to see the traceback of this exception, and with it those that led to it.
+    fn logged(&self, exc: &Bound<'_, PyAny>) {
+        let key = exc.as_ptr() as usize;
+        let exc_type = exc.get_type().as_ptr() as Key;
+        let mut st = self.state();
+        let mut todo: Vec<(usize, u64)> = match st.pending.get(&key) {
+            Some(p) if p.exc_type == exc_type => vec![(key, p.seq)],
+            _ => return,
+        };
+        while let Some((k, seq)) = todo.pop() {
+            if let Some(p) = st.pending.get_mut(&k).filter(|p| p.seq == seq && !p.logged) {
+                p.logged = true;
+                todo.extend(&p.behind);
+            }
+        }
+    }
+
     /// Settle every exception still being followed and return what was recorded, as plain data.
     pub fn take(&self, py: Python<'_>) -> PyResult<Records> {
         let (codes, calls, settled) = {
@@ -377,7 +473,7 @@ impl Monitor {
             let codes: Vec<Py<PyAny>> = st
                 .codes
                 .values()
-                .filter(|(_, mine)| *mine)
+                .filter(|(_, kind)| *kind == Kind::Mine)
                 .map(|(c, _)| c.clone_ref(py))
                 .collect();
             let calls: Vec<(Py<PyAny>, u64, f64)> = st
@@ -388,13 +484,12 @@ impl Monitor {
             let settled: Vec<Settled> = st
                 .settled
                 .iter()
-                .map(|(&(exc_type, raised, caught, caught_type), (count, msg))| Settled {
+                .map(|(&(exc_type, raised, caught, caught_type), tally)| Settled {
                     exc_type: st.object(py, exc_type),
                     raised: (st.object(py, raised.0), raised.1),
                     caught: (st.object(py, caught.0), caught.1),
                     caught_type: st.object(py, caught_type),
-                    count: *count,
-                    message: msg.clone(),
+                    tally: tally.clone(),
                 })
                 .collect();
             (codes, calls, settled)
@@ -427,8 +522,9 @@ impl Monitor {
                     .try_iter()?
                     .filter_map(|c| c.ok()?.getattr("__name__").ok()?.extract().ok())
                     .collect(),
-                message: s.message,
-                count: s.count,
+                message: s.tally.message,
+                count: s.tally.count,
+                logged: s.tally.logged,
                 raised: lines.place(s.raised.0.bind(py), s.raised.1)?,
                 source: source_file(py, &caught.file),
                 caught,
@@ -440,21 +536,27 @@ impl Monitor {
 
 #[pymethods]
 impl Monitor {
-    // ---------------------------------------------------------------- timing
-
     fn on_start(&self, py: Python<'_>, code: &Bound<'_, PyAny>, _offset: &Bound<'_, PyAny>) -> Py<PyAny> {
-        if !self.is_mine(code) {
-            return self.disable.clone_ref(py);
+        match self.kind_once(code) {
+            Kind::Mine if self.timing => {
+                let key = code.as_ptr() as Key;
+                let mut st = self.state();
+                *st.calls.entry(key).or_insert(0) += 1;
+                st.enter(key);
+                py.None()
+            }
+            Kind::Hook(hook) => {
+                self.hooked(py, hook);
+                py.None()
+            }
+            _ => self.disable.clone_ref(py), // no more of these from this function
         }
-        let key = code.as_ptr() as Key;
-        let mut st = self.state();
-        *st.calls.entry(key).or_insert(0) += 1;
-        st.enter(key);
-        py.None()
     }
 
+    // ---------------------------------------------------------------- timing
+
     fn on_resume(&self, py: Python<'_>, code: &Bound<'_, PyAny>, _offset: &Bound<'_, PyAny>) -> Py<PyAny> {
-        if !self.is_mine(code) {
+        if self.kind_once(code) != Kind::Mine {
             return self.disable.clone_ref(py);
         }
         self.state().enter(code.as_ptr() as Key);
@@ -469,7 +571,7 @@ impl Monitor {
         _offset: &Bound<'_, PyAny>,
         _value: &Bound<'_, PyAny>,
     ) -> Py<PyAny> {
-        if !self.is_mine(code) {
+        if self.kind_once(code) != Kind::Mine {
             return self.disable.clone_ref(py);
         }
         self.state().leave(code.as_ptr() as Key);
@@ -511,9 +613,17 @@ impl Monitor {
         let key = exc.as_ptr() as usize;
         let origin = self.state().pending.get(&key).map(|p| p.origin);
         if let Some(origin) = origin {
-            let same = traceback(exc)
-                .is_some_and(|tb| has_next(&tb) && innermost_code(&tb).is_some_and(|c| c.as_ptr() as Key == origin));
-            if same {
+            let tb = traceback(exc);
+            let innermost = tb.as_ref().and_then(innermost_code);
+            let same =
+                tb.as_ref().is_some_and(has_next) && innermost.as_ref().is_some_and(|c| c.as_ptr() as Key == origin);
+            // `raise e.with_traceback(None)` starts a new traceback, in the handler that has it
+            if same || being_handled(py) == key {
+                if let Some(c) = innermost.filter(|_| !same) {
+                    let mut st = self.state();
+                    let origin = st.keep(&c);
+                    st.pending.entry(key).and_modify(|p| p.origin = origin);
+                }
                 self.flies(code, offset, key); // same exception, propagating or raised again
                 self.hand_on(py, key);
                 return py.None();

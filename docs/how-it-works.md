@@ -12,7 +12,8 @@ It listens to these events:
 
 | Event | Used for |
 | --- | --- |
-| `PY_START`, `PY_RESUME`, `PY_THROW` | a function starting, or a generator or coroutine resuming |
+| `PY_START` | a function starting: counts calls, and recognises the library functions below |
+| `PY_RESUME`, `PY_THROW` | a generator or coroutine resuming |
 | `PY_RETURN`, `PY_YIELD`, `PY_UNWIND` | a function finishing, suspending, or exiting with an exception |
 | `RAISE` | an exception being raised, or passing through a frame |
 | `EXCEPTION_HANDLED` | an exception landing in a handler |
@@ -33,6 +34,20 @@ An error raised while another one is being handled carries that one along (`__co
 `__cause__`), so the first one isn't lost: it shows up in the traceback of the second. That only
 holds once the second error leaves the handler. If it is caught inside, like the `KeyError` in
 `except Exception: try: notify() except KeyError: pass`, the first error is still swallowed.
+
+## Library functions it recognises
+
+Some things that decide what became of an error happen without any exception event. hushed notices
+them by the library function that does them. When one of these starts, it reads the function's
+arguments from its frame. It doesn't replace or wrap anything.
+
+| Function | What it says |
+| --- | --- |
+| `traceback.TracebackException` | the traceback is being formatted: by `logging`, `traceback.print_exc()`, `unittest`, ... |
+| `capture_exception`, `format_exception` and `print_exception` in any library, and `rich.traceback.Traceback.extract` | an error tracker or a logging library has the error |
+
+They are found by their code object, so a function of yours with the same name isn't mistaken for one,
+and if a library changes, the worst case is that its handlers are judged by their source alone.
 
 ## The Rust engine
 

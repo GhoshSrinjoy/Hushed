@@ -44,6 +44,10 @@ Run both after changing the report or the examples. Times change from run to run
 | `src/auto.rs` | `import hushed`: watching from the import, the report at exit |
 | `src/tracer.rs` | runs the script under `sys.monitoring` and builds the report data |
 | `src/monitor.rs` | the hooks that run on every call, return and exception |
+| `src/hooks.rs` | library functions that say what became of an error |
+| `src/records.rs` | what a run recorded, as plain data |
+| `src/judge.rs` | the rules: which of the recorded errors were swallowed, and why |
+| `src/baseline.rs` | the file of accepted errors |
 | `src/source.rs` | source analysis: functions, complexity, what each `except` block does |
 | `src/report.rs` | text and JSON output |
 | `src/paths.rs` | which files count as the user's code |
