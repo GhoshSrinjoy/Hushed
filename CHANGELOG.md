@@ -18,8 +18,9 @@ First release as `hushed`.
   lists such handlers.
 - An error counts as logged when its traceback was really written, also when a helper, a framework
   (Flask, `unittest`, ...) or an error tracker did it for the handler.
-- Errors in asyncio tasks: one that ended a task nobody awaited counts as swallowed, and one that
-  `gather(return_exceptions=True)` returned is listed when nothing raised or logged it.
+- Errors in asyncio tasks and in the tasks of pools: one that ended a task whose result nobody read counts
+  as swallowed. One that the code got as a value (`gather(return_exceptions=True)`, `future.exception()`,
+  a pool's `error_callback`) is listed when nothing raised or logged it.
 - The report names the worker processes, forked children and Python subprocesses it did not see into,
   instead of ending in "no swallowed errors". When it does end that way, it says how many files it
   watched.

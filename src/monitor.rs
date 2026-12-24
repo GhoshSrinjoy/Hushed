@@ -85,7 +85,7 @@ enum Fate {
     Flying(Flight),                  // on its way up
     Caught { at: At, as_type: Key }, // in a handler, as itself or as the error a library made of it
     Carried,                         // inside another exception, which took it out of its handler
-    Returned(At),                    // in the results of the `gather()` called there
+    Returned(Stop, At),              // the program got it as a value: how, and where
 }
 
 /// The last line an exception passed on its way up. When that is in a coroutine and nothing catches
@@ -133,6 +133,7 @@ struct State {
     pending: FxHashMap<usize, Pending>,
     settled: FxHashMap<SwallowKey, Tally>,
     gathers: FxHashMap<usize, At>, // address of the future `gather()` returned -> where it was called
+    asked: FxHashMap<u64, (usize, At)>, // thread -> the future whose `exception()` it called last, and where
     unwatched: FxHashMap<(String, At), u64>, // processes: what and where started -> how many
     seq: u64,
     test: Option<Arc<str>>,           // the test that is running, under pytest
@@ -183,7 +184,7 @@ impl State {
             _ if !p.mine => return,
             Fate::Caught { at, as_type } => (Stop::Handler, at, as_type),
             Fate::Flying(Flight { at, coroutine: true }) => (Stop::Task, at, p.exc_type),
-            Fate::Returned(at) => (Stop::Gather, at, p.exc_type),
+            Fate::Returned(how, at) => (how, at, p.exc_type),
             _ => return,
         };
         let key = (p.exc_type, p.raised, stop, at, as_type);
@@ -462,7 +463,7 @@ impl Monitor {
 
     /// A function from `hooks` has started. Reading its arguments must never disturb the program.
     fn hooked(&self, py: Python<'_>, hook: Hook) {
-        let always = matches!(hook, Hook::Gather | Hook::Worker | Hook::Subprocess);
+        let always = matches!(hook, Hook::Gather | Hook::Asked | Hook::Worker | Hook::Subprocess);
         if always || !self.state().pending.is_empty() {
             let _ = self.notice(py, hook);
         }
@@ -505,13 +506,44 @@ impl Monitor {
             }
             Hook::GatherDone => {
                 let exc = args.get_item("fut")?.getattr("_exception")?; // .exception() marks it as seen
-                if args.get_item("return_exceptions")?.is_truthy()? && !exc.is_none() {
+                if args.get_item("return_exceptions")?.is_truthy()? {
                     let gather = args.get_item("outer")?.as_ptr() as usize;
-                    let mut st = self.state();
-                    if let Some(&at) = st.gathers.get(&gather) {
-                        let returned = st.pending.get_mut(&(exc.as_ptr() as usize));
-                        returned.into_iter().for_each(|p| p.fate = Fate::Returned(at));
-                    }
+                    let at = self.state().gathers.get(&gather).copied();
+                    self.returned(&exc, Stop::Gather, at);
+                }
+            }
+            Hook::Asked => {
+                // when a library asks, for example asyncio for a future of its own, it passes the error on
+                let caller = frame.getattr("f_back")?;
+                if !caller.is_none() && self.is_mine(&caller.getattr("f_code")?) {
+                    let at = self.at(&caller)?;
+                    let future = args.get_item("self")?;
+                    let asked = (future.as_ptr() as usize, at);
+                    self.state().asked.insert(thread_key(), asked); // it may have to wait for the error
+                    self.returned(&future.getattr("_exception")?, Stop::Asked, Some(at));
+                }
+            }
+            Hook::Failed => {
+                let future = args.get_item("self")?.as_ptr() as usize;
+                let asked = self
+                    .state()
+                    .asked
+                    .values()
+                    .find(|(f, _)| *f == future)
+                    .map(|(_, at)| *at);
+                self.returned(&args.get_item("exception")?, Stop::Asked, asked);
+            }
+            Hook::PoolResult => {
+                let result = args.get_item("self")?;
+                let callback = result.getattr("_error_callback")?;
+                let (done, first) = match args.get_item("success_result") {
+                    Ok(chunk) => (chunk, result.getattr("_success")?.is_truthy()?), // only the first is passed on
+                    Err(_) => (args.get_item("obj")?, true),
+                };
+                let (success, value): (bool, Bound<'_, PyAny>) = done.extract()?;
+                if !success && first && !callback.is_none() {
+                    let at = callback.getattr("__code__").map(|code| (self.state().keep(&code), 0));
+                    self.returned(&value, Stop::Callback, at.ok().or_else(|| self.caught_at(&value)));
                 }
             }
             Hook::Complaint => {
@@ -533,6 +565,23 @@ impl Monitor {
             }
         }
         Ok(())
+    }
+
+    /// The program gets this error as a value, there. It may look at it or not.
+    fn returned(&self, exc: &Bound<'_, PyAny>, how: Stop, at: Option<At>) {
+        let exc_type = exc.get_type().as_ptr() as Key;
+        let mut st = self.state();
+        let p = st.pending.get_mut(&(exc.as_ptr() as usize));
+        if let (Some(p), Some(at)) = (p.filter(|p| p.exc_type == exc_type), at) {
+            p.fate = Fate::Returned(how, at);
+        }
+    }
+
+    fn caught_at(&self, exc: &Bound<'_, PyAny>) -> Option<At> {
+        match self.state().pending.get(&(exc.as_ptr() as usize))?.fate {
+            Fate::Caught { at, .. } => Some(at),
+            _ => None,
+        }
     }
 
     /// A process was started from this frame, and nobody watches it.

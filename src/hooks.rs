@@ -1,6 +1,6 @@
 //! Library functions that say what became of an error when no exception event does: something
-//! formats its traceback, or asyncio puts it in a list of results. They are recognised by their code
-//! object when they start, and their arguments are read from their frame. Nothing is patched.
+//! formats its traceback, or it is returned as a result. They are recognised by their code object
+//! when they start, and their arguments are read from their frame. Nothing is patched.
 
 use pyo3::prelude::*;
 
@@ -17,6 +17,12 @@ pub enum Hook {
     GatherDone,
     /// asyncio logs an error that nobody else took care of ("Task exception was never retrieved").
     Complaint,
+    /// Someone calls `exception()` of a `concurrent.futures` future.
+    Asked,
+    /// Such a future gets an error for its result.
+    Failed,
+    /// A task of a `multiprocessing` pool is done.
+    PoolResult,
     /// `multiprocessing` starts a worker process.
     Worker,
     /// `subprocess` starts a program.
@@ -24,7 +30,7 @@ pub enum Hook {
 }
 
 /// Functions known by module and name.
-const KNOWN: [(&str, &str, Hook); 8] = [
+const KNOWN: [(&str, &str, Hook); 12] = [
     ("traceback", "TracebackException.__init__", Hook::Traceback),
     ("rich.traceback", "Traceback.extract", Hook::Report),
     // pytest reports every error it makes one of these of: failed tests, skipped ones, ...
@@ -36,6 +42,10 @@ const KNOWN: [(&str, &str, Hook); 8] = [
         "BaseEventLoop.default_exception_handler",
         Hook::Complaint,
     ),
+    ("concurrent.futures._base", "Future.exception", Hook::Asked),
+    ("concurrent.futures._base", "Future.set_exception", Hook::Failed),
+    ("multiprocessing.pool", "ApplyResult._set", Hook::PoolResult),
+    ("multiprocessing.pool", "MapResult._set", Hook::PoolResult),
     ("multiprocessing.process", "BaseProcess.start", Hook::Worker),
     ("subprocess", "Popen._execute_child", Hook::Subprocess),
 ];

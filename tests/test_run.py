@@ -19,7 +19,7 @@ EXPECTED = {
     ("logged_message_only", "ValueError"): (1, "except", True),
     ("finally_return", "ValueError"): (1, "finally", True),
     ("Thread._bootstrap_inner", "ValueError"): (1, "thread", True),
-    ("_WorkItem.run", "ValueError"): (1, "library", True),
+    ("_WorkItem.run", "ValueError"): (1, "pool", True),
     # a handler for a specific type expected the error, so whatever it does, it's on purpose
     ("reraised_then_caught", "ValueError"): (1, "except", False),
     ("second_clause", "TypeError"): (1, "except", False),
@@ -66,7 +66,7 @@ class RunTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(out.splitlines()[-1], "done")
         self.assertEqual(swallowed(report), EXPECTED)
-        self.assertEqual(report["summary"], {"hidden_errors": 6, "returned_by_gather": 0, "accepted": 0,
+        self.assertEqual(report["summary"], {"hidden_errors": 6, "returned_as_results": 0, "accepted": 0,
                                              "caught_on_purpose": 60})
         self.assertIn("6 errors were swallowed (the run looked fine)", err)
         self.assertIn("+ 11 errors were caught on purpose, 60 times in all; show them with --all", err)

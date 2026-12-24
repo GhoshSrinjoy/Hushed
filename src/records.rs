@@ -22,6 +22,10 @@ pub enum Stop {
     Task,
     /// `gather(return_exceptions=True)`, which returned it as a result. `caught` is that call.
     Gather,
+    /// The `exception()` of a future, which returned it. `caught` is that call.
+    Asked,
+    /// The `error_callback` of a `multiprocessing` pool. `caught` is that function.
+    Callback,
 }
 
 /// Errors of one type, raised and caught at the same places, after which the run went on.

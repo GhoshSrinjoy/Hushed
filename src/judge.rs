@@ -8,7 +8,6 @@ use indexmap::IndexSet;
 use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Location {
@@ -26,7 +25,7 @@ pub struct Swallowed {
     pub count: u64,
     pub raised: Location,
     pub caught: Location,
-    pub kind: &'static str, // "except", "with", "finally", "thread", "task", "gather", "library" or "unknown"
+    pub kind: &'static str, // what caught it: see `swallowed` below, and docs/report.md
     pub hidden: bool,       // true: the error vanished; false: accepted, or caught on purpose and handled visibly
     pub logged: bool,       // its traceback was logged or printed, by whatever function
     pub accepted: Option<&'static str>, // what accepted an error that vanished: "comment" or "baseline"
@@ -76,10 +75,11 @@ pub struct RunResult {
 }
 
 impl Swallowed {
-    /// `gather(return_exceptions=True)` returned the error as a result, and that was the last that
-    /// was seen of it. The program may have looked at it or not.
+    /// The program got the error as a value, for example from `gather(return_exceptions=True)`, and
+    /// that was the last that was seen of it. It may have looked at the error or not.
     pub fn in_results(&self) -> bool {
-        self.kind == "gather" && !self.hidden && !self.logged && self.accepted.is_none()
+        let returned = matches!(self.kind, "gather" | "future" | "callback");
+        returned && !self.hidden && !self.logged && self.accepted.is_none()
     }
 }
 
@@ -130,7 +130,11 @@ impl<'r> Judge<'r> {
     /// Fill `result` with what was recorded. "Never ran" covers the program's own `entry` file, or
     /// every watched file with `all`: a big program rarely runs all its code.
     pub fn fill(&mut self, result: &mut RunResult, records: &Records, entry: Option<&str>, all: bool) {
-        for c in records.caught.iter().filter(|c| !by_test_runner(c)) {
+        for c in records
+            .caught
+            .iter()
+            .filter(|c| !by_test_runner(c) && !ends_a_thread(c))
+        {
             let mut swallowed = self.swallowed(c);
             swallowed.tests = result.suite.then(|| c.tests.clone());
             result.swallowed.push(swallowed);
@@ -247,6 +251,8 @@ impl<'r> Judge<'r> {
         let (site, hidden, handler) = match site.filter(|_| c.stop == Stop::Handler) {
             _ if c.stop == Stop::Task => ("task", true, None),
             _ if c.stop == Stop::Gather => ("gather", strict, None),
+            _ if c.stop == Stop::Asked => ("future", strict, None),
+            _ if c.stop == Stop::Callback => ("callback", strict, None),
             Some(Site::Finally) => ("finally", true, None),
             Some(Site::With { suppress }) => ("with", strict && suppress, None),
             Some(Site::Except(h)) => (
@@ -258,13 +264,8 @@ impl<'r> Judge<'r> {
         };
         let kind = if mine || c.stop != Stop::Handler {
             site
-        } else if Path::new(&c.caught.file)
-            .file_name()
-            .is_some_and(|n| n == "threading.py")
-        {
-            "thread"
         } else {
-            "library"
+            library_kind(&c.caught)
         };
         // Python prints the traceback of an error that kills a thread, but the program goes on
         let logged = c.logged && kind != "thread";
@@ -326,6 +327,22 @@ fn by_test_runner(c: &Caught) -> bool {
     file.contains("/_pytest/") || file.ends_with("/unittest/case.py")
 }
 
+/// Did a thread call `sys.exit()`? That ends the thread, and isn't an error.
+fn ends_a_thread(c: &Caught) -> bool {
+    c.bases.iter().any(|b| b == "SystemExit") && library_kind(&c.caught) == "thread"
+}
+
+/// What kind of library code this is, for one that catches errors of the user's code.
+fn library_kind(place: &Place) -> &'static str {
+    let file = place.file.replace('\\', "/");
+    match place.function.as_str() {
+        _ if file.ends_with("/threading.py") => "thread",
+        "_WorkItem.run" if file.ends_with("/concurrent/futures/thread.py") => "pool",
+        "worker" if file.ends_with("/multiprocessing/pool.py") => "pool",
+        _ => "library",
+    }
+}
+
 /// Why the error counts as swallowed or not. `site` is what caught it, read from the source;
 /// `logged` is what was seen to happen, by whatever function the handler called.
 fn reason(kind: &str, site: &str, handler: Option<&Handler>, logged: bool) -> String {
@@ -336,6 +353,8 @@ fn reason(kind: &str, site: &str, handler: Option<&Handler>, logged: bool) -> St
         ("with", _) => "suppressed by a `with` block".into(),
         ("finally", _) => "dropped by a `finally` block (return/break/continue inside it)".into(),
         ("gather", _) => "returned as a result by `gather(return_exceptions=True)`".into(),
+        ("future", _) => "returned by the future's `exception()`".into(),
+        ("callback", _) => "passed to this function, the `error_callback`".into(),
         ("task", _) if logged => "ended its asyncio task".into(),
         ("task", _) => return "ended its asyncio task; the rest of the program kept going".into(),
         _ if kind == "library" => return "caught inside library code (source not available)".into(),
@@ -348,6 +367,7 @@ fn reason(kind: &str, site: &str, handler: Option<&Handler>, logged: bool) -> St
     };
     match kind {
         "thread" => "killed its thread; the rest of the program kept going".into(),
+        "pool" if !logged => "kept as the result of a pool task; nothing read it".into(),
         "library" => format!("caught inside library code: {judged}"),
         _ => judged,
     }

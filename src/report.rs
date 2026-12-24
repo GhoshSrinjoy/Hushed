@@ -254,8 +254,12 @@ fn errors(out: &mut Out, result: &RunResult, show_all: bool, names: &Names) {
         }
     }
     if !in_results.is_empty() {
-        let what = "returned by gather() and never raised or logged";
-        out.line(vec![seg(format!("! {}", how_many(&in_results, what)), "bold yellow")]);
+        let what = if in_results.len() == 1 { "a result" } else { "results" };
+        let count = how_many(&in_results, &format!("returned as {what}"));
+        out.line(vec![seg(
+            format!("! {count}, and never raised or logged"),
+            "bold yellow",
+        )]);
         for s in &in_results {
             swallowed(out, s);
         }
@@ -622,7 +626,7 @@ pub fn run_json(result: &RunResult) -> Value {
             "summary".into(),
             json!({
                 "hidden_errors": hidden,
-                "returned_by_gather": in_results,
+                "returned_as_results": in_results,
                 "accepted": accepted,
                 "caught_on_purpose": on_purpose,
             }),

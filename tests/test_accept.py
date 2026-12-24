@@ -103,7 +103,7 @@ class CommentTests(unittest.TestCase):
         self.assertEqual(set(accepted(report).values()), {"comment"})
         self.assertEqual(set(hidden(report)), {("other_type", "TypeError"), ("in_the_body", "ValueError"),
                                                ("in_a_string", "ValueError"), ("misspelled", "ValueError")})
-        self.assertEqual(report["summary"], {"hidden_errors": 4, "returned_by_gather": 0, "accepted": 5,
+        self.assertEqual(report["summary"], {"hidden_errors": 4, "returned_as_results": 0, "accepted": 5,
                                              "caught_on_purpose": 0})
         self.assertIn("Accepted: 5 errors", proc.stderr)
         self.assertIn("`except (KeyError, Exception)` silently ignored (# hushed: ignore)", proc.stderr)
@@ -177,7 +177,7 @@ class BaselineTests(unittest.TestCase):
             p.python("app.py", env={"HUSHED_WRITE_BASELINE": "known.json"})
             self.assertEqual(p.report()["summary"]["hidden_errors"], 1)
             p.python("app.py", env={"HUSHED_BASELINE": "known.json"})
-            self.assertEqual(p.report()["summary"], {"hidden_errors": 0, "returned_by_gather": 0, "accepted": 1,
+            self.assertEqual(p.report()["summary"], {"hidden_errors": 0, "returned_as_results": 0, "accepted": 1,
                                                      "caught_on_purpose": 0})
             missing = p.python("app.py", env={"HUSHED_BASELINE": "missing.json"})  # never stops the program
             self.assertEqual(missing.returncode, 0)
