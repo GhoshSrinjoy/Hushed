@@ -5,8 +5,9 @@
 //! uncaught exception (and left it in `sys.last_exc`); a `sys.exit()` code is remembered by the
 //! monitor. Only the main process reports: forked and `multiprocessing` children stay quiet.
 
+use crate::baseline::Baseline;
 use crate::cli;
-use crate::judge::RunResult;
+use crate::judge::{Rules, RunResult};
 use crate::paths;
 use crate::report;
 use crate::tracer::Watch;
@@ -28,7 +29,9 @@ pub struct Session {
     started: Instant,
     show_all: bool,
     top: usize,
+    rules: Rules,
     json: Option<String>,
+    new_baseline: Option<String>,
     done: AtomicBool,
 }
 
@@ -47,13 +50,12 @@ impl Session {
         } else if let Some(code) = self.watch.monitor.get().exit_code(py) {
             result.exited(code.bind(py));
         }
-        self.watch.fill(py, &mut result, self.entry.as_deref(), self.show_all)?;
+        self.watch
+            .fill(py, &mut result, &self.rules, self.entry.as_deref(), self.show_all)?;
         let _ = py.import("sys")?.getattr("stdout")?.call_method0("flush"); // the program's output first
         report::print_run(py, &result, self.show_all, self.top, "HUSHED_ALL=1")?;
-        if let Some(file) = &self.json {
-            if let Err(e) = cli::write_json(file, &report::run_json(&result)) {
-                cli::complain(py, &e)?;
-            }
+        if let Err(e) = cli::write_files(py, &result, self.json.as_deref(), self.new_baseline.as_deref()) {
+            cli::complain(py, &e)?;
         }
         Ok(())
     }
@@ -94,6 +96,17 @@ fn start(py: Python<'_>) -> PyResult<()> {
     if let Some(dirs) = setting("HUSHED_INCLUDE") {
         roots.extend(std::env::split_paths(&dirs).map(|d| d.to_string_lossy().into_owned()));
     }
+    let new_baseline = setting("HUSHED_WRITE_BASELINE").map(|f| paths::absolute(&f));
+    let mut rules = Rules::default();
+    if let Some(file) = setting("HUSHED_BASELINE").filter(|_| new_baseline.is_none()) {
+        match Baseline::read(&file) {
+            Ok(baseline) => rules.baseline = Some(baseline),
+            Err(e) => drop(cli::complain(
+                py,
+                &e.replace("--write-baseline", "HUSHED_WRITE_BASELINE"),
+            )?),
+        }
+    }
     let watch = Watch::start(py, &roots, !flag("HUSHED_EXCEPTIONS_ONLY"))?;
     let session = Session {
         watch,
@@ -102,7 +115,9 @@ fn start(py: Python<'_>) -> PyResult<()> {
         started: Instant::now(),
         show_all: flag("HUSHED_ALL"),
         top: setting("HUSHED_TOP").and_then(|n| n.parse().ok()).unwrap_or(10),
+        rules,
         json: setting("HUSHED_JSON").map(|f| paths::absolute(&f)),
+        new_baseline,
         done: AtomicBool::new(false),
     };
     let session = Bound::new(py, session)?;

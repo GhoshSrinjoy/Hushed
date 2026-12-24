@@ -1,5 +1,7 @@
 //! The command line: `hushed run ...` and `hushed analyze ...`.
 
+use crate::baseline::Baseline;
+use crate::judge::{Rules, RunResult};
 use crate::{paths, report, source, tracer};
 use clap::{Args, Parser, Subcommand};
 use pyo3::prelude::*;
@@ -51,6 +53,12 @@ struct RunArgs {
     /// Exit with code 3 when errors were swallowed but the script itself succeeded
     #[arg(long)]
     fail_on_swallowed: bool,
+    /// Accept the errors listed in FILE, so only new ones count as swallowed
+    #[arg(long, value_name = "FILE")]
+    baseline: Option<String>,
+    /// List the errors swallowed in this run in FILE, for --baseline
+    #[arg(long, value_name = "FILE", conflicts_with = "baseline")]
+    write_baseline: Option<String>,
     /// Also watch code under DIR (default: the script's folder)
     #[arg(long, value_name = "DIR")]
     include: Vec<String>,
@@ -110,6 +118,13 @@ fn run(py: Python<'_>, args: RunArgs) -> PyResult<i32> {
         return complain(py, &format!("can't open file '{target}': no such file"));
     };
     roots.extend(args.include);
+    let rules = match args.baseline.as_deref().map(Baseline::read).transpose() {
+        Ok(baseline) => Rules { baseline },
+        Err(e) => return complain(py, &e),
+    };
+    // before the script runs, because it may change the current directory
+    let json = args.json.map(|f| paths::absolute(&f));
+    let new_baseline = args.write_baseline.map(|f| paths::absolute(&f));
     let options = tracer::Options {
         target,
         args: args.command[1..].to_vec(),
@@ -117,21 +132,23 @@ fn run(py: Python<'_>, args: RunArgs) -> PyResult<i32> {
         roots,
         timing: !args.exceptions_only,
         all: args.all,
+        rules,
     };
     let result = tracer::run(py, &options)?;
     let _ = py.import("sys")?.getattr("stdout")?.call_method0("flush"); // the script's output first
     report::print_run(py, &result, args.all, args.top, "--all")?;
-    if let Some(file) = &args.json {
-        if let Err(e) = write_json(file, &report::run_json(&result)) {
-            return complain(py, &e);
-        }
+    if let Err(e) = write_files(py, &result, json.as_deref(), new_baseline.as_deref()) {
+        return complain(py, &e);
     }
     let hidden = result.swallowed.iter().any(|s| s.hidden);
-    Ok(if args.fail_on_swallowed && result.exit_code == 0 && hidden {
-        3
-    } else {
-        result.exit_code
-    })
+    // errors just written to a baseline are accepted
+    Ok(
+        if args.fail_on_swallowed && result.exit_code == 0 && hidden && new_baseline.is_none() {
+            3
+        } else {
+            result.exit_code
+        },
+    )
 }
 
 fn analyze(py: Python<'_>, args: AnalyzeArgs) -> PyResult<i32> {
@@ -179,13 +196,38 @@ fn python_files(path: &str) -> Vec<String> {
     found
 }
 
+/// Write the files a run was asked for: the JSON report and a new baseline.
+pub fn write_files(
+    py: Python<'_>,
+    result: &RunResult,
+    json: Option<&str>,
+    new_baseline: Option<&str>,
+) -> Result<(), String> {
+    if let Some(file) = json {
+        write_json(file, &report::run_json(result))?;
+    }
+    if let Some(file) = new_baseline {
+        let baseline = Baseline::of(&result.swallowed);
+        baseline.write(file)?;
+        let n = baseline.len();
+        let what = if n == 1 { "swallowed error" } else { "swallowed errors" };
+        let _ = say(py, &format!("wrote {n} {what} to {file}"));
+    }
+    Ok(())
+}
+
 pub fn write_json(file: &str, data: &serde_json::Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
     std::fs::write(file, text + "\n").map_err(|e| format!("can't write {file}: {e}"))
 }
 
-pub fn complain(py: Python<'_>, message: &str) -> PyResult<i32> {
+fn say(py: Python<'_>, message: &str) -> PyResult<()> {
     let stderr = py.import("sys")?.getattr("stderr")?;
     stderr.call_method1("write", (format!("hushed: {message}\n"),))?;
+    Ok(())
+}
+
+pub fn complain(py: Python<'_>, message: &str) -> PyResult<i32> {
+    say(py, message)?;
     Ok(2)
 }

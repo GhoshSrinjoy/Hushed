@@ -80,6 +80,43 @@ These are never reported:
 - an error that crashes the script: that's the crash on the status line;
 - `StopIteration`, `StopAsyncIteration` and `GeneratorExit`, which are control flow.
 
+## Accepting errors you know about
+
+Some errors are swallowed for a good reason, and an existing project may swallow many that you can't
+fix today. Accepted errors don't count as swallowed: they don't fail a build, and the report only
+counts them (`--all` lists them).
+
+**One handler: a comment.** Put `# hushed: ignore` on the line the report names after `caught`:
+
+```python
+try:
+    settings = json.load(open("settings.json"))
+except Exception:  # hushed: ignore[OSError]
+    settings = {}
+```
+
+- `# hushed: ignore[OSError]` accepts only the types it names and their subclasses. A missing file is
+  fine here, but a broken one still shows up. Separate several types with commas.
+- `# hushed: ignore` accepts every error.
+- It can follow another comment: `# noqa: BLE001  # hushed: ignore`.
+- It works on an `except` clause and on the `return` of a `finally` block that drops an error.
+  `hushed analyze` leaves out `except` blocks that accept every error.
+
+**Everything there is today: a baseline.** Write the errors of one run to a file, commit it, and only
+new ones count from then on:
+
+```bash
+hushed run --write-baseline hushed-baseline.json job.py
+hushed run --baseline hushed-baseline.json --fail-on-swallowed job.py
+```
+
+The file names each error by its type and the functions that raised and caught it. It has no line
+numbers or messages, so moving code around doesn't bring an error back. Another type, or the same type
+from another function, is a new error. When you have fixed some, write the file again.
+
+The file names are relative to the watched folder, so read a baseline with the same kind of command
+that wrote it.
+
 ## Reading `hushed analyze`
 
 For each file: a header with counts, a table of functions, and the `except` blocks that can hide
@@ -124,9 +161,10 @@ With `-v` the report also lists the `print()` calls and the assigned variable na
         "caught": {"file": "pipeline.py", "line": 33, "function": "price"},
         "kind": "except",
         "hidden": true,
+        "accepted": null,
         "handler": {
           "line": 33, "scope": "price", "catches": "Exception", "broad": true,
-          "verdict": "printed", "clause": "except Exception", "hides_errors": true
+          "verdict": "printed", "clause": "except Exception", "accepts": [], "hides_errors": true
         },
         "reason": "`except Exception` only printed the message; traceback lost"
       }
@@ -134,7 +172,7 @@ With `-v` the report also lists the `print()` calls and the assigned variable na
     "functions": [{"function": "main", "file": "pipeline.py", "line": 38, "calls": 1, "seconds": 0.0004}],
     "never_ran": [],
     "files": ["pipeline.py"],
-    "summary": {"hidden_errors": 3, "caught_on_purpose": 0}
+    "summary": {"hidden_errors": 3, "accepted": 0, "caught_on_purpose": 0}
   }
 }
 ```
@@ -147,10 +185,11 @@ With `-v` the report also lists the `print()` calls and the assigned variable na
 | `never_ran` | functions that never ran, in the script's own file (in every watched file with `--all`) |
 | `error`, `error_at` | for a crash: the error, and where in your code it was raised |
 | `swallowed[].kind` | `"except"`, `"with"`, `"finally"`, `"thread"`, `"library"`, or `"unknown"` when the source couldn't be read |
-| `swallowed[].hidden` | `true` for swallowed errors, `false` for errors caught on purpose |
-| `swallowed[].handler` | the `except` clause that caught it (also in library code); `verdict` is one of `ignored`, `printed`, `logged-message`, `logged`, `fallback`, `reraised` |
+| `swallowed[].hidden` | `true` for swallowed errors, `false` for errors that were accepted or caught on purpose |
+| `swallowed[].accepted` | `"comment"` or `"baseline"` for an accepted error, else `null` |
+| `swallowed[].handler` | the `except` clause that caught it (also in library code); `verdict` is one of `ignored`, `printed`, `logged-message`, `logged`, `fallback`, `reraised`, and `accepts` lists the types its `# hushed: ignore` comment names (`"*"` for all) |
 | `files` | the watched files that ran code |
-| `summary` | how many errors were swallowed (`hidden_errors`) and caught on purpose |
+| `summary` | how many errors were swallowed (`hidden_errors`), accepted, and caught on purpose |
 
 Locations use paths relative to the watched folder. Times are in seconds.
 
@@ -169,7 +208,7 @@ Locations use paths relative to the watched folder. Times are in seconds.
       ],
       "handlers": [
         {"line": 33, "scope": "price", "catches": "Exception", "broad": true, "verdict": "printed",
-         "clause": "except Exception", "hides_errors": true}
+         "clause": "except Exception", "accepts": [], "hides_errors": true}
       ],
       "prints": [[34, "price"], [42, "main"]],
       "variables": {"<module>": ["ROWS"], "load_settings": ["f"], "price": ["e"], "main": ["records", "settings", "total"]},

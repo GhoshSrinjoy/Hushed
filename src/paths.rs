@@ -75,8 +75,13 @@ impl Roots {
     }
 
     /// The path relative to the first watched or library folder that holds it, else the file name.
+    /// Installed packages start at the package's name, so they read the same on every system.
     pub fn display(&self, filename: &str) -> String {
         let parts = components(&absolute(filename));
+        let installed = parts.iter().rposition(|p| p == "site-packages" || p == "dist-packages");
+        if let Some(i) = installed.filter(|i| i + 1 < parts.len()) {
+            return parts[i + 1..].join("/");
+        }
         for root in self.mine.iter().chain(&self.skip) {
             let root = components(root);
             if parts.len() > root.len() && parts.iter().zip(&root).all(|(a, b)| normcase(a) == normcase(b)) {

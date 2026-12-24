@@ -170,12 +170,14 @@ pub fn print_run(py: Python<'_>, result: &RunResult, show_all: bool, top: usize,
     out.rule(&format!("hushed: {}", result.target));
     out.line(status(result));
 
-    let (hidden, handled): (Vec<&Swallowed>, Vec<&Swallowed>) = result.swallowed.iter().partition(|s| s.hidden);
+    let (hidden, visible): (Vec<&Swallowed>, Vec<&Swallowed>) = result.swallowed.iter().partition(|s| s.hidden);
+    let (accepted, handled): (Vec<&Swallowed>, Vec<&Swallowed>) = visible.iter().partition(|s| s.accepted.is_some());
     let looked_fine = result.status == "ok" || (result.status == "exit" && result.exit_code == 0);
     out.blank();
     if hidden.is_empty() {
         let tick = out.sym("✓", "+");
-        out.line(vec![seg(format!("{tick} no swallowed errors"), "bold green")]);
+        let new = if accepted.is_empty() { "" } else { "new " };
+        out.line(vec![seg(format!("{tick} no {new}swallowed errors"), "bold green")]);
     } else {
         let headline = format!("{} {}", out.sym("✗", "x"), how_many(&hidden, "swallowed"));
         out.line(vec![
@@ -186,23 +188,27 @@ pub fn print_run(py: Python<'_>, result: &RunResult, show_all: bool, top: usize,
             swallowed(&mut out, s);
         }
     }
-    if !handled.is_empty() {
+    let groups = [
+        (&accepted, "Accepted", "accepted by a comment or the baseline"),
+        (&handled, "Caught on purpose", "caught on purpose"),
+    ];
+    let mut counted = Vec::new();
+    for (errors, title, what) in groups.iter().filter(|(errors, ..)| !errors.is_empty()) {
         if show_all {
             out.blank();
-            out.line(vec![seg(
-                format!("Caught on purpose: {}", how_many(&handled, "")),
-                "bold",
-            )]);
-            for s in &handled {
+            out.line(vec![seg(format!("{title}: {}", how_many(errors, "")), "bold")]);
+            for s in *errors {
                 swallowed(&mut out, s);
             }
         } else {
-            let text = format!(
-                "  + {}; show them with {all_hint}",
-                how_many(&handled, "caught on purpose")
-            );
-            out.line(vec![seg(text, "dim")]);
+            counted.push(format!("  + {}", how_many(errors, what)));
         }
+    }
+    if let Some(last) = counted.last_mut() {
+        last.push_str(&format!("; show them with {all_hint}"));
+    }
+    for text in counted {
+        out.line(vec![seg(text, "dim")]);
     }
 
     if result.timing && !result.functions.is_empty() {
@@ -310,6 +316,11 @@ fn swallowed(out: &mut Out, s: &Swallowed) {
         String::new()
     };
     let arrow = out.sym("←", "<-");
+    let accepted = match s.accepted {
+        Some("baseline") => " (in the baseline)",
+        Some(_) => " (# hushed: ignore)",
+        None => "",
+    };
     let width = s.raised.function.chars().count().max(s.caught.function.chars().count());
     out.line(vec![plain("  "), seg(title, "bold"), seg(times, "yellow")]);
     out.line(vec![
@@ -326,7 +337,7 @@ fn swallowed(out: &mut Out, s: &Swallowed) {
             s.caught.function, s.caught.file, s.caught.line
         )),
         seg(
-            format!("  {arrow} {}", s.reason),
+            format!("  {arrow} {}{accepted}", s.reason),
             if s.hidden { "yellow" } else { "dim" },
         ),
     ]);
@@ -473,12 +484,16 @@ fn by_scope(out: &mut Out, title: &str, items: Vec<(String, Vec<String>)>) {
 
 pub fn run_json(result: &RunResult) -> Value {
     let mut run = serde_json::to_value(result).unwrap_or(Value::Null);
-    let hidden: u64 = result.swallowed.iter().filter(|s| s.hidden).map(|s| s.count).sum();
-    let on_purpose: u64 = result.swallowed.iter().filter(|s| !s.hidden).map(|s| s.count).sum();
+    let total = |wanted: fn(&Swallowed) -> bool| -> u64 {
+        result.swallowed.iter().filter(|s| wanted(s)).map(|s| s.count).sum()
+    };
+    let hidden = total(|s| s.hidden);
+    let accepted = total(|s| s.accepted.is_some());
+    let on_purpose = total(|s| !s.hidden && s.accepted.is_none());
     if let Value::Object(map) = &mut run {
         map.insert(
             "summary".into(),
-            json!({"hidden_errors": hidden, "caught_on_purpose": on_purpose}),
+            json!({"hidden_errors": hidden, "accepted": accepted, "caught_on_purpose": on_purpose}),
         );
     }
     json!({"tool": "hushed", "version": VERSION, "run": run})

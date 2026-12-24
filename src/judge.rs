@@ -1,5 +1,6 @@
 //! Turn what a run recorded into a report: which errors were swallowed, by what, and why.
 
+use crate::baseline::Baseline;
 use crate::paths::{self, Roots};
 use crate::records::{Caught, Place, Records};
 use crate::source::{self, Handler, Parsed, Site};
@@ -25,7 +26,8 @@ pub struct Swallowed {
     pub raised: Location,
     pub caught: Location,
     pub kind: &'static str, // "except", "with", "finally", "thread", "library" or "unknown"
-    pub hidden: bool,       // true: the error vanished; false: caught on purpose and handled visibly
+    pub hidden: bool,       // true: the error vanished; false: accepted, or caught on purpose and handled visibly
+    pub accepted: Option<&'static str>, // what accepted an error that vanished: "comment" or "baseline"
     pub handler: Option<Handler>,
     pub reason: String,
 }
@@ -72,15 +74,23 @@ impl RunResult {
     }
 }
 
+/// What the user adds to the rules in docs/report.md.
+#[derive(Debug, Default)]
+pub struct Rules {
+    pub baseline: Option<Baseline>, // errors to accept
+}
+
 pub struct Judge<'r> {
     roots: &'r Roots,
+    rules: &'r Rules,
     parsed: HashMap<String, Option<Parsed>>,
 }
 
 impl<'r> Judge<'r> {
-    pub fn new(roots: &'r Roots) -> Self {
+    pub fn new(roots: &'r Roots, rules: &'r Rules) -> Self {
         Judge {
             roots,
+            rules,
             parsed: HashMap::new(),
         }
     }
@@ -92,6 +102,7 @@ impl<'r> Judge<'r> {
         result.swallowed.sort_by_cached_key(|s| {
             (
                 !s.hidden,
+                s.accepted.is_none(),
                 Reverse(s.count),
                 s.raised.file.clone(),
                 s.raised.line,
@@ -174,10 +185,15 @@ impl<'r> Judge<'r> {
             Some(Site::With) => ("with", false, None),
             Some(Site::Except(h)) => (
                 "except",
-                h.hides_errors || (h.verdict == "reraised" && h.broad),
+                h.swallows() || (h.verdict == "reraised" && h.broad),
                 Some(h.clone()),
             ),
             _ => ("unknown", false, None),
+        };
+        let ignored = match (&handler, parsed) {
+            (Some(h), _) => source::accepts(&h.accepts, &bases),
+            (None, Some(p)) => source::accepts(p.ignored_at(c.caught.line), &bases),
+            _ => false,
         };
         let kind = if mine {
             site
@@ -192,7 +208,7 @@ impl<'r> Judge<'r> {
         if let Some(h) = &handler {
             caught.line = h.line; // the clause that matched, not the first clause of the try
         }
-        Swallowed {
+        let mut swallowed = Swallowed {
             exc_type: c.exc_type.clone(),
             message: c.message.clone(),
             count: c.count,
@@ -201,8 +217,19 @@ impl<'r> Judge<'r> {
             caught,
             kind,
             hidden,
+            accepted: None,
             handler,
+        };
+        if hidden {
+            let baseline = self.rules.baseline.as_ref();
+            swallowed.accepted = if mine && ignored {
+                Some("comment")
+            } else {
+                baseline.filter(|b| b.accepts(&swallowed)).map(|_| "baseline")
+            };
+            swallowed.hidden = swallowed.accepted.is_none();
         }
+        swallowed
     }
 
     fn location(&self, place: &Place) -> Location {

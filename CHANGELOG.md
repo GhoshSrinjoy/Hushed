@@ -13,6 +13,9 @@ First release as `hushed`.
   frozen standard library modules).
 - The report counts each swallowed error once, with how often it happened in all, and lists the
   functions that never ran in the script's own file (in every watched file with `--all`).
+- Accept errors you know about: `# hushed: ignore` on an `except` line (or `# hushed: ignore[OSError]`
+  for some types only), or a baseline of everything swallowed today (`--write-baseline`, `--baseline`),
+  so that only new errors count.
 - `import hushed` at the top of a program gives the same report when the program exits, without
   changing how it is started. Options are environment variables (`HUSHED_JSON`, `HUSHED_ALL`, ...),
   and `HUSHED=0` turns it off.

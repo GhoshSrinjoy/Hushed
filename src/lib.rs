@@ -3,6 +3,7 @@
 //! interpreter version and calls `main` (the command line) or `watch` (`import hushed`).
 
 mod auto;
+mod baseline;
 mod cli;
 mod judge;
 mod monitor;

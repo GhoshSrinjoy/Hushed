@@ -255,6 +255,8 @@ $env:HUSHED_ALL = "1"; python examples/quickstart.py; Remove-Item Env:HUSHED_ALL
 | `HUSHED_ALL=1` | Also list the errors caught on purpose, and the functions that never ran in every watched file. |
 | `HUSHED_EXCEPTIONS_ONLY=1` | Skip timing: the program runs at full speed and only swallowed errors are reported. |
 | `HUSHED_JSON=FILE` | Also write the report to `FILE` as JSON ([format](report.md#json-format)). |
+| `HUSHED_BASELINE=FILE` | Accept the errors listed in `FILE`, so only new ones count ([more](report.md#accepting-errors-you-know-about)). |
+| `HUSHED_WRITE_BASELINE=FILE` | List the errors swallowed in this run in `FILE`, to use with `HUSHED_BASELINE`. |
 | `HUSHED_INCLUDE=DIR` | Also watch code under `DIR`. Separate several folders with `:` (`;` on Windows). |
 | `HUSHED_TOP=N` | How many functions the timing table shows (default 10). |
 

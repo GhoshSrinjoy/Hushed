@@ -2,7 +2,7 @@
 
 use indexmap::IndexMap;
 use serde::Serialize;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use tree_sitter::{Node, Parser, Tree};
 
 const BROAD: [&str; 2] = ["Exception", "BaseException"];
@@ -66,7 +66,20 @@ pub struct Handler {
     pub broad: bool,     // bare, `Exception` or `BaseException`
     pub verdict: &'static str,
     pub clause: String,
+    pub accepts: Vec<String>, // the types its `# hushed: ignore` comment names, or "*" for all
     pub hides_errors: bool,
+}
+
+impl Handler {
+    /// A handler for specific types expected that error, whatever it does with it.
+    pub fn swallows(&self) -> bool {
+        self.broad && matches!(self.verdict, "ignored" | "printed" | "logged-message" | "fallback")
+    }
+}
+
+/// Does a `# hushed: ignore` comment naming `types` accept an exception with these classes?
+pub fn accepts(types: &[String], bases: &HashSet<&str>) -> bool {
+    types.iter().any(|t| t == "*" || bases.contains(t.as_str()))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -92,9 +105,13 @@ pub struct FileReport {
     pub error: Option<String>,
 }
 
+/// `# hushed: ignore` comments: line -> the types they name.
+type Ignores = HashMap<usize, Vec<String>>;
+
 pub struct Parsed {
     source: Vec<u8>,
     tree: Tree,
+    ignores: Ignores,
     pub report: FileReport,
 }
 
@@ -134,11 +151,13 @@ pub fn parse(path: &str) -> Result<Parsed, String> {
         ..Default::default()
     };
     let root = tree.root_node();
+    let ignores = ignores(root, &source);
     if root.has_error() {
         report.error = Some(format!("syntax error at line {}", first_error_line(root)));
     } else {
         let mut c = Collector {
             src: &source,
+            ignores: ignores.clone(),
             stack: vec![("module", "<module>".into())],
             ..Collector::default()
         };
@@ -146,10 +165,20 @@ pub fn parse(path: &str) -> Result<Parsed, String> {
         (report.functions, report.handlers, report.prints, report.variables) =
             (c.functions, c.handlers, c.prints, c.variables);
     }
-    Ok(Parsed { source, tree, report })
+    Ok(Parsed {
+        source,
+        tree,
+        ignores,
+        report,
+    })
 }
 
 impl Parsed {
+    /// The types a `# hushed: ignore` comment on this line names.
+    pub fn ignored_at(&self, line: usize) -> &[String] {
+        self.ignores.get(&line).map_or(&[], Vec::as_slice)
+    }
+
     /// Find the construct that caught an exception at `line`. Python reports the first clause of a
     /// try statement as the catch point even when a later clause matched, so the clause is picked
     /// by matching the exception's class names (`type_names`: every class in its MRO).
@@ -206,6 +235,7 @@ impl Parsed {
 #[derive(Default)]
 struct Collector<'s> {
     src: &'s [u8],
+    ignores: Ignores,
     stack: Vec<(&'static str, String)>, // (kind, qualified name)
     functions: Vec<Function>,
     handlers: Vec<Handler>,
@@ -281,7 +311,7 @@ impl Collector<'_> {
                 self.visit_children(node);
             }
             "except_clause" => {
-                self.handlers.push(handler(node, &self.scope(), src));
+                self.handlers.push(handler(node, &self.scope(), src, &self.ignores));
                 if let Some(alias) = node
                     .child_by_field_name("value")
                     .and_then(|v| v.child_by_field_name("alias"))
@@ -369,9 +399,9 @@ impl Collector<'_> {
 
 // ---------------------------------------------------------------- except blocks
 
-fn handler(node: Node, scope: &str, src: &[u8]) -> Handler {
+fn handler(node: Node, scope: &str, src: &[u8], ignores: &Ignores) -> Handler {
     let types = caught_types(node);
-    let catches = types.map(|t| text(t, src).to_owned()).unwrap_or_default();
+    let catches = types.map(|t| one_line(text(t, src))).unwrap_or_default();
     let broad = types.is_none_or(|t| identifiers(t, src).iter().any(|n| BROAD.contains(&n.as_str())));
     let verdict = named(node)
         .into_iter()
@@ -382,7 +412,10 @@ fn handler(node: Node, scope: &str, src: &[u8]) -> Handler {
     } else {
         ""
     };
-    Handler {
+    // the comment can be on any line of the clause itself, up to its colon
+    let colon = children(node).iter().find(|c| c.kind() == ":").map(|c| line_of(*c));
+    let accepts = (line_of(node)..=colon.unwrap_or(line_of(node))).find_map(|line| ignores.get(&line));
+    let mut handler = Handler {
         line: line_of(node),
         scope: scope.to_owned(),
         clause: if catches.is_empty() {
@@ -393,9 +426,56 @@ fn handler(node: Node, scope: &str, src: &[u8]) -> Handler {
         catches,
         broad,
         verdict,
-        // a handler for specific types expected that error, whatever it does with it
-        hides_errors: broad && matches!(verdict, "ignored" | "printed" | "logged-message" | "fallback"),
+        accepts: accepts.cloned().unwrap_or_default(),
+        hides_errors: false,
+    };
+    handler.hides_errors = handler.swallows() && !handler.accepts.iter().any(|t| t == "*");
+    handler
+}
+
+fn ignores(root: Node, src: &[u8]) -> Ignores {
+    let mut found = Ignores::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "comment" {
+            if let Some(types) = ignored_types(text(n, src)) {
+                found.insert(line_of(n), types);
+            }
+        }
+        stack.extend(children(n));
     }
+    found
+}
+
+/// The types named by `# hushed: ignore[OSError, json.JSONDecodeError]`, or "*" for a plain
+/// `# hushed: ignore`. It can follow another comment (`# noqa: BLE001  # hushed: ignore`).
+fn ignored_types(comment: &str) -> Option<Vec<String>> {
+    let (before, after) = comment.split_once("hushed:")?;
+    let rest = after.trim_start().strip_prefix("ignore")?;
+    if !before.trim_end().ends_with('#') || rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(match rest.trim_start().strip_prefix('[') {
+        Some(list) => list
+            .split(']')
+            .next()?
+            .split(',')
+            .filter_map(|name| name.trim().rsplit('.').next())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        None => vec!["*".into()],
+    })
+}
+
+/// A tuple of types written over several lines, as it would look on one.
+fn one_line(types: &str) -> String {
+    let words: Vec<&str> = types.split_whitespace().collect();
+    words
+        .join(" ")
+        .replace("( ", "(")
+        .replace(", )", ")")
+        .replace(" )", ")")
 }
 
 /// The type expression of an `except` clause (without its `as name`), or None for a bare `except:`.

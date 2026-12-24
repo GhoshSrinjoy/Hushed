@@ -26,6 +26,8 @@ hushed run --all job.py --verbose     # --all is for hushed, --verbose is for jo
 | `--all` | Also list errors that were caught on purpose (without it they are only counted), and the functions that never ran in every watched file, not only in the script itself. |
 | `--exceptions-only` | Skip timing. The script runs at full speed, and only swallowed errors are reported. |
 | `--fail-on-swallowed` | Exit with code 3 if the script succeeded but errors were swallowed. Meant for CI. |
+| `--baseline FILE` | Accept the errors listed in `FILE`, so only new ones count as swallowed ([more](report.md#accepting-errors-you-know-about)). |
+| `--write-baseline FILE` | List the errors swallowed in this run in `FILE`, to use with `--baseline`. The exit code is the script's own. |
 | `--json FILE` | Also write the full report to `FILE` as JSON ([format](report.md#json-format)). |
 | `--include DIR` | Also watch code under `DIR`. Repeat it for more folders. |
 | `--top N` | How many functions the timing table shows (default 10). |
@@ -51,7 +53,7 @@ reports the line in your code that called the library.
 | 1 | the script crashed with an uncaught exception (Python's normal traceback is printed too) |
 | 130 | the script was stopped with Ctrl+C |
 | 3 | `--fail-on-swallowed` was given, the script succeeded, and errors were swallowed |
-| 2 | hushed itself could not start: bad arguments, no such file, or Python older than 3.12 |
+| 2 | hushed itself could not start: bad arguments, no such file, a baseline it can't read, or Python older than 3.12 |
 
 ## `hushed analyze`
 
@@ -103,6 +105,8 @@ Its options are environment variables, so they can be changed without touching t
 | `HUSHED=0` | (no option) Make `import hushed` do nothing, without removing the line. |
 | `HUSHED_ALL=1` | `--all` |
 | `HUSHED_EXCEPTIONS_ONLY=1` | `--exceptions-only` |
+| `HUSHED_BASELINE=FILE` | `--baseline FILE`. If the file can't be read, hushed says so and the program runs anyway. |
+| `HUSHED_WRITE_BASELINE=FILE` | `--write-baseline FILE` |
 | `HUSHED_JSON=FILE` | `--json FILE` |
 | `HUSHED_INCLUDE=DIR` | `--include DIR`; separate several folders with `:` (`;` on Windows) |
 | `HUSHED_TOP=N` | `--top N` |

@@ -1,6 +1,6 @@
 //! Run a script under sys.monitoring, from `sys.argv` to its exit code.
 
-use crate::judge::{Judge, Location, RunResult};
+use crate::judge::{Judge, Location, Rules, RunResult};
 use crate::monitor::{self, Monitor};
 use crate::paths::{self, Roots};
 use pyo3::exceptions::{
@@ -33,6 +33,7 @@ pub struct Options {
     pub roots: Vec<String>,
     pub timing: bool,
     pub all: bool, // list functions that never ran in every watched file, not only the script's
+    pub rules: Rules,
 }
 
 /// `sys.monitoring` switched on for one `Monitor`, until `stop`.
@@ -107,9 +108,16 @@ impl Watch {
     }
 
     /// Fill `result` with what was recorded. Call it after `stop`.
-    pub fn fill(&self, py: Python<'_>, result: &mut RunResult, entry: Option<&str>, all: bool) -> PyResult<()> {
+    pub fn fill(
+        &self,
+        py: Python<'_>,
+        result: &mut RunResult,
+        rules: &Rules,
+        entry: Option<&str>,
+        all: bool,
+    ) -> PyResult<()> {
         let records = self.monitor.get().take(py)?;
-        Judge::new(self.roots()).fill(result, &records, entry, all);
+        Judge::new(self.roots(), rules).fill(result, &records, entry, all);
         Ok(())
     }
 }
@@ -211,7 +219,7 @@ pub fn run(py: Python<'_>, opts: &Options) -> PyResult<RunResult> {
             result.crashed(&value, &tb, watch.roots())?;
         }
     }
-    watch.fill(py, &mut result, entry.as_deref(), opts.all)?;
+    watch.fill(py, &mut result, &opts.rules, entry.as_deref(), opts.all)?;
     Ok(result)
 }
 

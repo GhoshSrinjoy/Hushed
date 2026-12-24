@@ -14,6 +14,19 @@ Errors caught on purpose (by a handler for a specific exception type, logged wit
 suppressed with `contextlib.suppress`) never fail the build. See
 [the rules](report.md#when-an-error-counts-as-swallowed).
 
+## Start in a project that already swallows errors
+
+Write a baseline of the errors there are today and commit it. The build then fails only when a new one
+appears:
+
+```bash
+hushed run --write-baseline hushed-baseline.json nightly_job.py                    # once
+hushed run --baseline hushed-baseline.json --fail-on-swallowed nightly_job.py      # in CI
+```
+
+To accept a single handler for good, put `# hushed: ignore` on its `except` line. Both are described in
+[Accepting errors you know about](report.md#accepting-errors-you-know-about).
+
 ## GitHub Actions
 
 ```yaml
