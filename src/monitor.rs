@@ -506,6 +506,7 @@ impl Monitor {
             return;
         }
         let (exc_type, message) = (exc.get_type().into_any(), message(exc));
+        self.ask_for_test();
         let mut st = self.state();
         st.settle(key); // an earlier exception that had the same address
         let exc_type = st.keep(&exc_type);

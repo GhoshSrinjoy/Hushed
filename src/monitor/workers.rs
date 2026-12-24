@@ -20,7 +20,7 @@ use pyo3::types::{PyDict, PyTuple, PyWeakrefMethods, PyWeakrefReference};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{Seek, Write};
+use std::io::{BufRead, BufReader, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, PoisonError};
@@ -33,18 +33,64 @@ const KEY: &str = "hushed";
 /// The file in the folder of a run that says which test is running.
 const TEST: &str = "test";
 
+/// How long a child process relies on what it read there. Between two tests, pytest itself needs longer
+/// than that, but a loop can have many errors in this time.
+const TEST_IS_KNOWN: Duration = Duration::from_micros(50);
+
 /// Where the processes of a run leave their records.
 #[derive(Default)]
 pub(super) struct Folder {
     path: Option<PathBuf>, // made when the first of them starts
     ids: u64,              // how many this process has given
+    test: Option<Handy>,   // the file that says which test is running
+}
+
+impl Folder {
+    fn test(&mut self) -> Option<&mut Handy> {
+        let path = self.path.as_ref()?.join(TEST);
+        Some(self.test.get_or_insert_with(|| Handy::new(path)))
+    }
+}
+
+/// A file that is needed again and again.
+struct Handy {
+    path: PathBuf,
+    open: Option<File>,
+}
+
+impl Handy {
+    fn new(path: PathBuf) -> Self {
+        Handy { path, open: None }
+    }
+
+    /// Read or write it from the start. Opening and closing take much longer than that on Windows, so
+    /// the file stays open there. Elsewhere they take no time, and a program that closes all files, to
+    /// become a daemon, would get the number of this one for its own.
+    fn with<T>(&mut self, act: impl FnOnce(&mut File) -> io::Result<T>) -> io::Result<T> {
+        let mut file = match self.open.take() {
+            Some(mut file) => {
+                file.rewind()?;
+                file
+            }
+            None => {
+                let mut how = File::options();
+                how.read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&self.path)?
+            }
+        };
+        let result = act(&mut file);
+        self.open = cfg!(windows).then_some(file);
+        result
+    }
 }
 
 /// The records of a child process, for the one that reports. They are written again and again, over
 /// what is in two files that take turns: when the process is killed meanwhile, one of them is whole.
 pub(super) struct Diary {
-    path: PathBuf, // without the number of the file
-    open: [Option<File>; 2],
+    files: [Handy; 2],
     lines: Lines,
     begun: Instant,
     written: u32,    // how many times
@@ -56,23 +102,7 @@ impl Diary {
         let mut text = format!("{}\n", self.written).into_bytes();
         serde_json::to_writer(&mut text, records)?;
         writeln!(text, "\n{}", self.written)?;
-        let turn = self.written as usize % 2;
-        let mut file = match self.open[turn].take() {
-            Some(file) => file,
-            None => {
-                let mut how = File::options();
-                how.write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(numbered(&self.path, turn))?
-            }
-        };
-        file.rewind()?;
-        file.write_all(&text)?;
-        // Closing takes much longer than writing on Windows. Elsewhere it takes no time, and a program
-        // that closes all files, to become a daemon, would get the number of this one for its own.
-        self.open[turn] = Some(file).filter(|_| cfg!(windows));
-        Ok(())
+        self.files[self.written as usize % 2].with(|file| file.write_all(&text))
     }
 
     /// The last records in these files that are whole.
@@ -190,15 +220,15 @@ impl Monitor {
     /// Note down which test is running, for the other processes of this run. A server or a pool can
     /// outlive the test that started it.
     pub(super) fn tell_test(&self) {
-        let file = self.folder().path.as_ref().map(|folder| folder.join(TEST));
-        let Some(file) = file.filter(|_| self.has_tests.load(Ordering::Relaxed)) else {
+        if !self.has_tests.load(Ordering::Relaxed) {
             return;
-        };
+        }
         let name = self.state().test.clone();
         let line = format!("{}\n", name.as_deref().unwrap_or_default());
-        // in one go, over what is there: someone may be reading it
-        let file = File::options().write(true).create(true).truncate(false).open(file);
-        let _ = file.and_then(|mut file| file.write_all(line.as_bytes()));
+        if let Some(file) = self.folder().test() {
+            // in one go, over what is there: someone may be reading it
+            let _ = file.with(|file| file.write_all(line.as_bytes()));
+        }
     }
 
     /// In a child process: look which test is running.
@@ -206,23 +236,21 @@ impl Monitor {
         if !self.is_child.load(Ordering::Relaxed) || !self.has_tests.load(Ordering::Relaxed) {
             return;
         }
-        {
-            let mut st = self.state();
-            if st
-                .test_seen
-                .is_some_and(|seen| seen.elapsed() < Duration::from_millis(1))
-            {
-                return; // tests don't change that fast, but errors can come that fast
-            }
-            st.test_seen = Some(Instant::now());
-        }
-        let file = self.folder().path.as_ref().map(|folder| folder.join(TEST));
-        let text = file.and_then(|file| fs::read(file).ok()).unwrap_or_default();
-        let Some(end) = text.iter().position(|byte| *byte == b'\n') else {
+        let now = Instant::now();
+        let seen = self.state().test_seen;
+        if seen.is_some_and(|seen| now.duration_since(seen) < TEST_IS_KNOWN) {
             return;
-        };
-        let name = String::from_utf8_lossy(&text[..end]);
+        }
+        let mut line = Vec::new();
+        if let Some(file) = self.folder().test() {
+            let _ = file.with(|file| BufReader::new(file).read_until(b'\n', &mut line));
+        }
         let mut st = self.state();
+        st.test_seen = Some(now);
+        if line.pop() != Some(b'\n') {
+            return; // there is no such file, or it isn't complete yet
+        }
+        let name = String::from_utf8_lossy(&line);
         if st.test.as_deref().unwrap_or_default() != name {
             st.test = Some(name).filter(|name| !name.is_empty()).map(Arc::from);
         }
@@ -331,8 +359,7 @@ impl Monitor {
         let folder = self.folder().path.clone();
         if let Ok(mut diary) = self.diary.try_lock() {
             *diary = id.zip(folder).map(|(id, folder)| Diary {
-                path: folder.join(format!("{id}_{}", process::id())),
-                open: [None, None],
+                files: [0, 1].map(|turn| Handy::new(numbered(&folder.join(format!("{id}_{}", process::id())), turn))),
                 lines: Lines::default(),
                 begun: Instant::now(),
                 written: 0,
@@ -402,9 +429,12 @@ impl Monitor {
         if self.is_child.load(Ordering::Relaxed) {
             return Vec::new();
         }
-        let Some(folder) = self.folder().path.take() else {
-            return Vec::new();
+        let folder = {
+            let mut folder = self.folder();
+            folder.test = None;
+            folder.path.take()
         };
+        let Some(folder) = folder else { return Vec::new() };
         let files = fs::read_dir(&folder).into_iter().flatten().flatten();
         let names: FxHashSet<PathBuf> = files.map(|file| file.path().with_extension("")).collect();
         let mut found = Vec::new();

@@ -294,48 +294,33 @@ class PytestTests(unittest.TestCase):
         self.project.write("test_shop.py", """\
             import multiprocessing
             from concurrent.futures import ProcessPoolExecutor
-            from multiprocessing.connection import Client, Listener
 
             import pytest
             from shop import price
 
-            def serve(address):
-                with Listener(address) as listener:
-                    while True:
-                        with listener.accept() as connection:
-                            text = connection.recv()
-                            if text is None:
-                                return
-                            connection.send(price(text))
+            def serve(connection):
+                while text := connection.recv():
+                    connection.send(price(text))
 
             @pytest.fixture(scope="module")
-            def server():
-                context = multiprocessing.get_context("spawn")
-                with Listener(("localhost", 0)) as free:
-                    address = free.address
-                process = context.Process(target=serve, args=[address])
+            def ask():
+                here, there = multiprocessing.Pipe()
+                process = multiprocessing.get_context("spawn").Process(target=serve, args=[there])
                 process.start()
 
                 def ask(text):
-                    while True:
-                        try:
-                            with Client(address) as connection:
-                                connection.send(text)
-                                return text and connection.recv()
-                        except ConnectionRefusedError:   # it isn't there yet
-                            pass
+                    here.send(text)
+                    return here.recv()
                 yield ask
-                ask(None)
+                here.send(None)
                 process.join()
 
-            def test_first(server):
-                assert server("1.5") == 1.5
+            def test_good(ask):
+                assert ask("1.5") == 1.5
 
-            def test_second(server):
-                assert server("two") == 0
-
-            def test_third(server):
-                assert server("three") == 0
+            @pytest.mark.parametrize("n", range(50))
+            def test_bad(ask, n):   # less than a millisecond each
+                assert ask("one") == 0
 
             def test_own_pool():
                 with ProcessPoolExecutor(1) as executor:
@@ -343,8 +328,8 @@ class PytestTests(unittest.TestCase):
             """)
         report, text = self.report()
         found = next(s for s in report["swallowed"] if s["caught"]["function"] == "price")
-        self.assertEqual((found["count"], found["tests"]), (3, [
-            "test_shop.py::test_second", "test_shop.py::test_third", "test_shop.py::test_own_pool"]))
+        self.assertEqual((found["count"], found["tests"]), (51, [
+            *(f"test_shop.py::test_bad[{n}]" for n in range(50)), "test_shop.py::test_own_pool"]))
         self.assertEqual((report["processes"], report["not_watched"]), (3, []))
 
     @unittest.skipUnless(importlib.util.find_spec("xdist"), "needs pytest-xdist")

@@ -22,9 +22,9 @@ cargo clippy --release -- -D warnings  # lints
 ```
 
 The tests run `python -m hushed` from an empty folder. If the Rust part was built into the checkout,
-they use the checkout; otherwise they use the installed package. CI runs them on Linux, macOS and
-Windows with Python 3.12, 3.13 and 3.14 (see `.github/workflows/ci.yml`). Without pytest and
-pytest-xdist, the tests of the pytest plugin are skipped.
+they use the checkout; otherwise they use the installed package. CI runs them on Linux with every
+Python version from 3.12 to 3.15, and on macOS and Windows with the oldest and the newest of those (see
+`.github/workflows/ci.yml`). Without pytest and pytest-xdist, the tests of the pytest plugin are skipped.
 
 ## Screenshots and example output
 

@@ -2,6 +2,7 @@
 import multiprocessing
 import os
 import sys
+import tempfile
 import unittest
 from collections import Counter
 
@@ -338,10 +339,10 @@ class WorkerTests(unittest.TestCase):
         self.each("process", options=["--exceptions-only", "--fail-on-swallowed"], code=3)
 
     def test_leaves_no_files(self):
-        temp = os.path.join(self.project.path, "temp")
-        os.mkdir(temp)
+        # macOS has long names for temporary folders, but doesn't allow sockets in one that is longer still
+        place = "/tmp" if sys.platform == "darwin" else self.project.path
         for method in METHODS:
-            with self.subTest(method):
+            with self.subTest(method), tempfile.TemporaryDirectory(dir=place) as temp:
                 names = "TMPDIR", "TEMP", "TMP"
                 proc = self.project.run("app.py", method, "process", "daemon", env=dict.fromkeys(names, temp))
                 self.assertEqual(proc.returncode, 0, proc.stderr)
