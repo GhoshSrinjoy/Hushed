@@ -71,10 +71,11 @@ It builds one wheel per platform:
 - Windows: x64
 
 The wheels use Python's stable ABI, so each one covers every Python from 3.12 on. The workflow
-also builds a source distribution, creates a GitHub release with all files, and uploads them to
-PyPI.
+also builds a source distribution, creates a GitHub release with all files and the notes from the
+changelog, and uploads them to PyPI.
 
-1. Set the new version in `Cargo.toml` (the only place it lives) and add a `CHANGELOG.md` entry.
+1. Set the new version in `Cargo.toml` (the only place it lives) and add a `CHANGELOG.md` entry with
+   the heading `## 0.3.0 (2026-12-25)`.
 2. Commit, then tag and push:
 
    ```bash
@@ -82,8 +83,10 @@ PyPI.
    git push origin v0.3.0
    ```
 
-The workflow refuses to publish if the tag doesn't match the version in `Cargo.toml`. To try the
-whole build without publishing, run the workflow by hand from the Actions tab.
+The workflow refuses to publish if the tag doesn't match the version in `Cargo.toml`, or if one of the
+wheels it can try (all but Linux on ARM and musl) doesn't work. When GitHub has no machine free for a
+job, which happens with Macs, re-run the failed jobs. To try the whole build without publishing, run the
+workflow by hand from the Actions tab.
 
 ### One-time PyPI setup
 
