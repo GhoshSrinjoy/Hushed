@@ -66,7 +66,7 @@ Run both after changing the report or the examples. Times change from run to run
 Releases are built and published by `.github/workflows/release.yml` when a version tag is pushed.
 It builds one wheel per platform:
 
-- Linux: x86_64 and aarch64, for both glibc and musl
+- Linux: x86_64 and aarch64, for both glibc and musl (Alpine)
 - macOS: x86_64 and arm64
 - Windows: x64
 
@@ -83,10 +83,10 @@ changelog, and uploads them to PyPI.
    git push origin v0.3.0
    ```
 
-The workflow refuses to publish if the tag doesn't match the version in `Cargo.toml`, or if one of the
-wheels it can try (all but Linux on ARM and musl) doesn't work. When GitHub has no machine free for a
-job, which happens with Macs, re-run the failed jobs. To try the whole build without publishing, run the
-workflow by hand from the Actions tab.
+Before the workflow publishes anything, it runs the tests with every wheel, on the platform that the wheel
+is for, and checks that the tag matches the version in `Cargo.toml`. When GitHub has no machine free for a
+job, which happens with Apple silicon, re-run the failed jobs. To try the whole build without publishing,
+run the workflow by hand from the Actions tab.
 
 ### One-time PyPI setup
 

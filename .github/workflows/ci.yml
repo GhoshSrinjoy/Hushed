@@ -34,7 +34,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: # every version on Linux, the oldest and the newest one elsewhere
+        # Every version on Linux, the oldest and the newest one elsewhere. Macs with Apple silicon can take
+        # hours to get, so only the release workflow uses one, as well as ARM and Alpine Linux.
+        include:
           - { os: ubuntu-latest, python: "3.12" }
           - { os: ubuntu-latest, python: "3.13" }
           - { os: ubuntu-latest, python: "3.14" }
@@ -42,7 +44,7 @@ jobs:
           - { os: windows-latest, python: "3.12" }
           - { os: windows-latest, python: "3.15" }
           - { os: macos-26-intel, python: "3.12" }
-          - { os: macos-latest, python: "3.15" } # Apple silicon
+          - { os: macos-26-intel, python: "3.15" }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
