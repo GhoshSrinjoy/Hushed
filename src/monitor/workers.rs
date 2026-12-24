@@ -9,7 +9,7 @@
 //! process. An outcome that wasn't known yet is written down at once. Counts and times follow before
 //! a result is sent and every now and then, so that writing takes only a small part of the time.
 
-use super::{info, thread_key, At, Kind, Lines, Monitor, State, ELSEWHERE};
+use super::{address, cause, info, thread_key, At, Exception, Kind, Lines, Monitor, State, ELSEWHERE};
 use crate::auto;
 use crate::hooks::Hook;
 use crate::paths::{self, Roots, BY_VALUE};
@@ -293,12 +293,8 @@ impl Monitor {
         Ok(())
     }
 
-    /// An error was raised in this code. When that is `BaseProcess.start`, there is no process.
-    pub(super) fn may_not_start(&self, py: Python<'_>, code: &Bound<'_, PyAny>) {
-        let kind = self.state().codes.get(&(code.as_ptr() as usize)).map(|(_, kind)| *kind);
-        if kind != Some(Kind::Hook(Hook::Worker)) {
-            return;
-        }
+    /// An error was raised in `BaseProcess.start`: then there is no process.
+    pub(super) fn may_not_start(&self, py: Python<'_>) {
         let process = py
             .import("sys")
             .and_then(|sys| sys.call_method1("_getframe", (0,)))
@@ -315,7 +311,7 @@ impl Monitor {
         let frame = py.import("sys")?.call_method1("_getframe", (0,))?;
         let mut next = frame.clone();
         while !next.is_none() {
-            if self.kind(&next.getattr("f_code")?, |_| true) == Kind::Hook(Hook::Worker) {
+            if self.look_up(&next.getattr("f_code")?, |_| true).0 == Kind::Hook(Hook::Worker) {
                 let id = id_of(&next.getattr("f_locals")?.get_item("self")?)?;
                 self.state().forking.insert(thread_key(), (id, true));
                 return Ok(());
@@ -519,8 +515,8 @@ impl Monitor {
     fn functions(&self, py: Python<'_>) -> PyResult<Vec<(Place, usize)>> {
         let mut todo: Vec<Py<PyAny>> = {
             let st = self.state();
-            let mine = st.codes.values().filter(|(_, kind)| *kind == Kind::Mine);
-            mine.map(|(code, _)| code.clone_ref(py)).collect()
+            let mine = st.codes.values().filter(|code| code.kind == Kind::Mine);
+            mine.map(|code| code.object.clone_ref(py)).collect()
         };
         let mut found = Vec::new();
         while let Some(code) = todo.pop() {
@@ -548,8 +544,8 @@ impl Monitor {
 
     /// For an error that a worker sent back: where it was raised there and which function of the pool
     /// caught it, and the object with the text of its traceback, which the pool adds to it.
-    pub(super) fn sent(&self, exc: &Bound<'_, PyAny>) -> Option<((Place, Place), Py<PyWeakrefReference>)> {
-        let cause = exc.getattr("__cause__").ok().filter(|cause| !cause.is_none())?;
+    pub(super) fn sent(&self, exc: &Exception<'_>) -> Option<((Place, Place), Py<PyWeakrefReference>)> {
+        let cause = cause(exc)?;
         let class: String = cause.get_type().getattr("__name__").ok()?.extract().ok()?;
         if !class.ends_with("RemoteTraceback") {
             return None;
@@ -561,15 +557,15 @@ impl Monitor {
     }
 
     /// When the exception being followed at this address came from another process: is this that one?
-    pub(super) fn is_followed(&self, exc: &Bound<'_, PyAny>) -> Option<bool> {
+    pub(super) fn is_followed(&self, exc: &Exception<'_>) -> Option<bool> {
         let py = exc.py();
         let sent = {
             let st = self.state();
-            let p = st.pending.get(&(exc.as_ptr() as usize))?;
+            let p = st.pending.get(&address(exc))?;
             p.sent.as_ref()?.clone_ref(py)
         };
-        let cause = exc.getattr("__cause__").ok()?;
-        Some(sent.bind(py).upgrade().is_some_and(|sent| sent.is(&cause)))
+        let sent = sent.bind(py).upgrade();
+        Some(sent.is_some_and(|sent| cause(exc).is_some_and(|cause| cause.is(&sent))))
     }
 }
 
@@ -584,8 +580,13 @@ impl State {
 
     /// Forget what happened, but not the objects that are known by their addresses. Returns the rest.
     fn start_afresh(&mut self) -> State {
+        let mut codes = std::mem::take(&mut self.codes);
+        for code in codes.values_mut() {
+            (code.calls, code.spent) = (0, 0.0);
+            code.running.clear();
+        }
         let fresh = State {
-            codes: std::mem::take(&mut self.codes),
+            codes,
             kept: std::mem::take(&mut self.kept),
             seq: self.seq,
             test: self.test.clone(),

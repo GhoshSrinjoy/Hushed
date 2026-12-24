@@ -4,12 +4,9 @@ use crate::judge::{Judge, Location, Rules, RunResult};
 use crate::monitor::{self, Lines, Monitor};
 use crate::paths::{self, Roots};
 use crate::records::Records;
-use pyo3::exceptions::{
-    PyGeneratorExit, PyKeyboardInterrupt, PyRuntimeError, PyStopAsyncIteration, PyStopIteration, PySystemExit,
-};
+use pyo3::exceptions::{PyKeyboardInterrupt, PyRuntimeError, PySystemExit};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
-use pyo3::PyTypeInfo;
+use pyo3::types::{PyDict, PyList};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -60,24 +57,8 @@ impl Watch {
         let tool = (3..=4u8) // the tool ids with no assigned role
             .find(|i| mon.call_method1("get_tool", (*i,)).is_ok_and(|t| t.is_none()))
             .ok_or_else(|| PyRuntimeError::new_err("no free sys.monitoring tool id (another tool is using 3 and 4)"))?;
-        let control_flow = PyTuple::new(
-            py,
-            [
-                PyStopIteration::type_object(py),
-                PyStopAsyncIteration::type_object(py),
-                PyGeneratorExit::type_object(py),
-            ],
-        )?;
-        let monitor = Bound::new(
-            py,
-            Monitor::new(
-                tool,
-                roots,
-                timing,
-                mon.getattr("DISABLE")?.unbind(),
-                control_flow.into_any().unbind(),
-            ),
-        )?;
+        let disable = mon.getattr("DISABLE")?.unbind();
+        let monitor = Bound::new(py, Monitor::new(tool, roots, timing, disable))?;
 
         let events = mon.getattr("events")?;
         let timing_hooks: &[(&str, &str)] = if timing { &TIMING_HOOKS } else { &[] };
