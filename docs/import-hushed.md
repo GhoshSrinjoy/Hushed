@@ -62,7 +62,7 @@ finished normally in 0.00s
 ✗ 1 error was swallowed (the run looked fine)
   FileNotFoundError: [Errno 2] No such file or directory: 'config.json'
       raised  load_config  quickstart.py:12
-      caught  load_config  quickstart.py:14  ← `except Exception` took a fallback path
+      caught  load_config  quickstart.py:14  ← `except Exception` silently ignored
   + 1 error was caught on purpose; show them with HUSHED_ALL=1
 
 Time per function  (includes the calls it makes)
@@ -227,7 +227,7 @@ crashed in 0.00s: KeyError: 'database_url' at connect (crash.py:20)
 ✗ 1 error was swallowed
   FileNotFoundError: [Errno 2] No such file or directory: 'config.json'
       raised  load_config  crash.py:13
-      caught  load_config  crash.py:15  ← `except Exception` took a fallback path
+      caught  load_config  crash.py:15  ← `except Exception` silently ignored
 
 Time per function  (includes the calls it makes)
       0.000s  load_config  1 call
@@ -255,6 +255,7 @@ $env:HUSHED_ALL = "1"; python examples/quickstart.py; Remove-Item Env:HUSHED_ALL
 | `HUSHED_ALL=1` | Also list the errors caught on purpose, and the functions that never ran in every watched file. |
 | `HUSHED_EXCEPTIONS_ONLY=1` | Skip timing: the program runs at full speed and only swallowed errors are reported. |
 | `HUSHED_JSON=FILE` | Also write the report to `FILE` as JSON ([format](report.md#json-format)). |
+| `HUSHED_STRICT=1` | Also count errors that a handler for a specific type silently ignored ([more](report.md#strict)). |
 | `HUSHED_BASELINE=FILE` | Accept the errors listed in `FILE`, so only new ones count ([more](report.md#accepting-errors-you-know-about)). |
 | `HUSHED_WRITE_BASELINE=FILE` | List the errors swallowed in this run in `FILE`, to use with `HUSHED_BASELINE`. |
 | `HUSHED_INCLUDE=DIR` | Also watch code under `DIR`. Separate several folders with `:` (`;` on Windows). |
@@ -273,7 +274,7 @@ finished normally in 0.00s
 ✗ 1 error was swallowed (the run looked fine)
   FileNotFoundError: [Errno 2] No such file or directory: 'config.json'
       raised  load_config  quickstart.py:12
-      caught  load_config  quickstart.py:14  ← `except Exception` took a fallback path
+      caught  load_config  quickstart.py:14  ← `except Exception` silently ignored
 
 Caught on purpose: 1 error
   KeyError: 'retries'
@@ -298,7 +299,7 @@ finished normally in 0.00s
 ✗ 1 error was swallowed (the run looked fine)
   FileNotFoundError: [Errno 2] No such file or directory: 'config.json'
       raised  load_config  quickstart.py:12
-      caught  load_config  quickstart.py:14  ← `except Exception` took a fallback path
+      caught  load_config  quickstart.py:14  ← `except Exception` silently ignored
   + 1 error was caught on purpose; show them with HUSHED_ALL=1
 ```
 
@@ -354,7 +355,7 @@ if __name__ == "__main__":
 <!-- output: python examples/check_report.py report.json -->
 ```text
 $ python examples/check_report.py report.json
-quickstart.py:14: FileNotFoundError: [Errno 2] No such file or directory: 'config.json'  (x1, `except Exception` took a fallback path)
+quickstart.py:14: FileNotFoundError: [Errno 2] No such file or directory: 'config.json'  (x1, `except Exception` silently ignored)
 1 swallowed error(s)
 ```
 

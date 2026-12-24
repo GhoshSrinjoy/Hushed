@@ -53,6 +53,9 @@ struct RunArgs {
     /// Exit with code 3 when errors were swallowed but the script itself succeeded
     #[arg(long)]
     fail_on_swallowed: bool,
+    /// Also count errors that a handler for specific types silently ignored
+    #[arg(long)]
+    strict: bool,
     /// Accept the errors listed in FILE, so only new ones count as swallowed
     #[arg(long, value_name = "FILE")]
     baseline: Option<String>,
@@ -78,6 +81,9 @@ struct AnalyzeArgs {
     /// Python files or folders
     #[arg(required = true, value_name = "PATH")]
     paths: Vec<String>,
+    /// Also list handlers for specific types that silently ignore the error
+    #[arg(long)]
+    strict: bool,
     /// Also list print() calls and assigned variables
     #[arg(short, long)]
     verbose: bool,
@@ -119,7 +125,10 @@ fn run(py: Python<'_>, args: RunArgs) -> PyResult<i32> {
     };
     roots.extend(args.include);
     let rules = match args.baseline.as_deref().map(Baseline::read).transpose() {
-        Ok(baseline) => Rules { baseline },
+        Ok(baseline) => Rules {
+            strict: args.strict,
+            baseline,
+        },
         Err(e) => return complain(py, &e),
     };
     // before the script runs, because it may change the current directory
@@ -156,7 +165,7 @@ fn analyze(py: Python<'_>, args: AnalyzeArgs) -> PyResult<i32> {
     if files.is_empty() {
         return complain(py, "no Python files found");
     }
-    let reports: Vec<source::FileReport> = files.iter().map(|f| source::analyze_file(f)).collect();
+    let reports: Vec<source::FileReport> = files.iter().map(|f| source::analyze_file(f, args.strict)).collect();
     report::print_analysis(py, &reports, args.verbose)?;
     if let Some(file) = &args.json {
         if let Err(e) = write_json(file, &report::analysis_json(&reports)) {

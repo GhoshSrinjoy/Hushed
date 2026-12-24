@@ -77,6 +77,7 @@ impl RunResult {
 /// What the user adds to the rules in docs/report.md.
 #[derive(Debug, Default)]
 pub struct Rules {
+    pub strict: bool, // an error silently ignored in the user's code is swallowed whatever its type
     pub baseline: Option<Baseline>, // errors to accept
 }
 
@@ -150,7 +151,9 @@ impl<'r> Judge<'r> {
         for file in records.files.iter().filter(|f| listed(f)) {
             let key = paths::normcase(file);
             let shown = self.roots.display(file);
-            let Some(parsed) = self.parsed(file) else { continue };
+            let Some(parsed) = self.parsed(file, self.rules.strict) else {
+                continue;
+            };
             let missing = parsed.report.functions.iter().filter(|f| {
                 !f.decorators
                     .iter()
@@ -179,13 +182,14 @@ impl<'r> Judge<'r> {
         }
         // library handlers are judged by the same rules, from the library's source
         let bases: HashSet<&str> = c.bases.iter().map(String::as_str).collect();
-        let parsed = c.source.as_ref().and_then(|path| self.parsed(path));
+        let strict = self.rules.strict && mine;
+        let parsed = c.source.as_ref().and_then(|path| self.parsed(path, strict));
         let (site, hidden, handler) = match parsed.map(|p| p.catch_site(c.caught.line, &bases)) {
             Some(Site::Finally) => ("finally", true, None),
-            Some(Site::With) => ("with", false, None),
+            Some(Site::With { suppress }) => ("with", strict && suppress, None),
             Some(Site::Except(h)) => (
                 "except",
-                h.swallows() || (h.verdict == "reraised" && h.broad),
+                h.swallows(strict) || (h.verdict == "reraised" && h.broad),
                 Some(h.clone()),
             ),
             _ => ("unknown", false, None),
@@ -240,10 +244,10 @@ impl<'r> Judge<'r> {
         }
     }
 
-    fn parsed(&mut self, file: &str) -> Option<&Parsed> {
+    fn parsed(&mut self, file: &str, strict: bool) -> Option<&Parsed> {
         self.parsed
             .entry(file.to_owned())
-            .or_insert_with(|| source::parse(file).ok())
+            .or_insert_with(|| source::parse(file, strict).ok())
             .as_ref()
     }
 }

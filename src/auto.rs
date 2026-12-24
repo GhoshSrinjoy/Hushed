@@ -97,7 +97,10 @@ fn start(py: Python<'_>) -> PyResult<()> {
         roots.extend(std::env::split_paths(&dirs).map(|d| d.to_string_lossy().into_owned()));
     }
     let new_baseline = setting("HUSHED_WRITE_BASELINE").map(|f| paths::absolute(&f));
-    let mut rules = Rules::default();
+    let mut rules = Rules {
+        strict: flag("HUSHED_STRICT"),
+        baseline: None,
+    };
     if let Some(file) = setting("HUSHED_BASELINE").filter(|_| new_baseline.is_none()) {
         match Baseline::read(&file) {
             Ok(baseline) => rules.baseline = Some(baseline),

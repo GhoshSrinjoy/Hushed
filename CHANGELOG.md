@@ -13,6 +13,9 @@ First release as `hushed`.
   frozen standard library modules).
 - The report counts each swallowed error once, with how often it happened in all, and lists the
   functions that never ran in the script's own file (in every watched file with `--all`).
+- `--strict` also counts an error that a handler for a specific type silently ignored
+  (`except ConnectionError: return None`) or `contextlib.suppress` dropped. `hushed analyze --strict`
+  lists such handlers.
 - Accept errors you know about: `# hushed: ignore` on an `except` line (or `# hushed: ignore[OSError]`
   for some types only), or a baseline of everything swallowed today (`--write-baseline`, `--baseline`),
   so that only new errors count.

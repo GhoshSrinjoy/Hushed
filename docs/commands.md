@@ -26,6 +26,7 @@ hushed run --all job.py --verbose     # --all is for hushed, --verbose is for jo
 | `--all` | Also list errors that were caught on purpose (without it they are only counted), and the functions that never ran in every watched file, not only in the script itself. |
 | `--exceptions-only` | Skip timing. The script runs at full speed, and only swallowed errors are reported. |
 | `--fail-on-swallowed` | Exit with code 3 if the script succeeded but errors were swallowed. Meant for CI. |
+| `--strict` | Also count errors that a handler for a specific type silently ignored ([more](report.md#strict)). |
 | `--baseline FILE` | Accept the errors listed in `FILE`, so only new ones count as swallowed ([more](report.md#accepting-errors-you-know-about)). |
 | `--write-baseline FILE` | List the errors swallowed in this run in `FILE`, to use with `--baseline`. The exit code is the script's own. |
 | `--json FILE` | Also write the full report to `FILE` as JSON ([format](report.md#json-format)). |
@@ -70,6 +71,7 @@ value or yields, whether it has a docstring) and every `except` block that can h
 
 | Option | What it does |
 | --- | --- |
+| `--strict` | Also list handlers for specific types that silently ignore the error, like `except KeyError: pass`. |
 | `-v`, `--verbose` | Also list `print()` calls and assigned variables, per function. |
 | `--json FILE` | Also write the result to `FILE` as JSON ([format](report.md#json-format)). |
 
@@ -105,6 +107,7 @@ Its options are environment variables, so they can be changed without touching t
 | `HUSHED=0` | (no option) Make `import hushed` do nothing, without removing the line. |
 | `HUSHED_ALL=1` | `--all` |
 | `HUSHED_EXCEPTIONS_ONLY=1` | `--exceptions-only` |
+| `HUSHED_STRICT=1` | `--strict` |
 | `HUSHED_BASELINE=FILE` | `--baseline FILE`. If the file can't be read, hushed says so and the program runs anyway. |
 | `HUSHED_WRITE_BASELINE=FILE` | `--write-baseline FILE` |
 | `HUSHED_JSON=FILE` | `--json FILE` |

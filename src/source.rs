@@ -71,9 +71,14 @@ pub struct Handler {
 }
 
 impl Handler {
-    /// A handler for specific types expected that error, whatever it does with it.
-    pub fn swallows(&self) -> bool {
-        self.broad && matches!(self.verdict, "ignored" | "printed" | "logged-message" | "fallback")
+    /// A handler for specific types expected that error, whatever it does with it. With `strict`
+    /// it swallows the error too when it ignores it without a trace.
+    pub fn swallows(&self, strict: bool) -> bool {
+        match self.verdict {
+            "ignored" => self.broad || strict,
+            "printed" | "logged-message" | "fallback" => self.broad,
+            _ => false,
+        }
     }
 }
 
@@ -118,20 +123,22 @@ pub struct Parsed {
 /// Where a runtime exception was caught, read back from the source.
 pub enum Site<'p> {
     Except(&'p Handler),
-    With,
+    With { suppress: bool }, // is it `contextlib.suppress`?
     Finally,
     Unknown,
 }
 
-pub fn analyze_file(path: &str) -> FileReport {
-    parse(path).map(|p| p.report).unwrap_or_else(|error| FileReport {
-        path: path.to_owned(),
-        error: Some(error),
-        ..Default::default()
-    })
+pub fn analyze_file(path: &str, strict: bool) -> FileReport {
+    parse(path, strict)
+        .map(|p| p.report)
+        .unwrap_or_else(|error| FileReport {
+            path: path.to_owned(),
+            error: Some(error),
+            ..Default::default()
+        })
 }
 
-pub fn parse(path: &str) -> Result<Parsed, String> {
+pub fn parse(path: &str, strict: bool) -> Result<Parsed, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let body = if bytes.starts_with(b"\xef\xbb\xbf") {
         bytes[3..].to_vec()
@@ -157,6 +164,7 @@ pub fn parse(path: &str) -> Result<Parsed, String> {
     } else {
         let mut c = Collector {
             src: &source,
+            strict,
             ignores: ignores.clone(),
             stack: vec![("module", "<module>".into())],
             ..Collector::default()
@@ -191,7 +199,10 @@ impl Parsed {
                 continue;
             }
             match n.kind() {
-                "with_statement" if start == line => return Site::With,
+                "with_statement" if start == line => {
+                    let suppress = is_suppress(n, &self.source);
+                    return Site::With { suppress };
+                }
                 "try_statement" if innermost.is_none_or(|t| start > line_of(t)) => innermost = Some(n),
                 _ => {}
             }
@@ -235,6 +246,7 @@ impl Parsed {
 #[derive(Default)]
 struct Collector<'s> {
     src: &'s [u8],
+    strict: bool,
     ignores: Ignores,
     stack: Vec<(&'static str, String)>, // (kind, qualified name)
     functions: Vec<Function>,
@@ -311,7 +323,8 @@ impl Collector<'_> {
                 self.visit_children(node);
             }
             "except_clause" => {
-                self.handlers.push(handler(node, &self.scope(), src, &self.ignores));
+                self.handlers
+                    .push(handler(node, &self.scope(), src, &self.ignores, self.strict));
                 if let Some(alias) = node
                     .child_by_field_name("value")
                     .and_then(|v| v.child_by_field_name("alias"))
@@ -399,7 +412,7 @@ impl Collector<'_> {
 
 // ---------------------------------------------------------------- except blocks
 
-fn handler(node: Node, scope: &str, src: &[u8], ignores: &Ignores) -> Handler {
+fn handler(node: Node, scope: &str, src: &[u8], ignores: &Ignores, strict: bool) -> Handler {
     let types = caught_types(node);
     let catches = types.map(|t| one_line(text(t, src))).unwrap_or_default();
     let broad = types.is_none_or(|t| identifiers(t, src).iter().any(|n| BROAD.contains(&n.as_str())));
@@ -429,7 +442,7 @@ fn handler(node: Node, scope: &str, src: &[u8], ignores: &Ignores) -> Handler {
         accepts: accepts.cloned().unwrap_or_default(),
         hides_errors: false,
     };
-    handler.hides_errors = handler.swallows() && !handler.accepts.iter().any(|t| t == "*");
+    handler.hides_errors = handler.swallows(strict) && !handler.accepts.iter().any(|t| t == "*");
     handler
 }
 
@@ -493,7 +506,7 @@ fn classify(block: Node, src: &[u8]) -> &'static str {
     if own.iter().any(|n| n.kind() == "raise_statement") {
         return "reraised";
     }
-    if named(block).iter().all(|s| is_trivial(*s)) {
+    if named(block).iter().all(|s| is_trivial(*s, src)) {
         return "ignored";
     }
     let calls: Vec<Node> = own.into_iter().filter(|n| n.kind() == "call").collect();
@@ -519,15 +532,57 @@ fn classify(block: Node, src: &[u8]) -> &'static str {
     }
 }
 
-fn is_trivial(stmt: Node) -> bool {
+/// A statement that does nothing about the error: it skips it, or goes on with an empty value.
+fn is_trivial(stmt: Node, src: &[u8]) -> bool {
     match stmt.kind() {
         "pass_statement" | "continue_statement" | "break_statement" => true,
-        "expression_statement" => matches!(named(stmt).as_slice(), [only] if CONSTANTS.contains(&only.kind())),
-        "return_statement" => {
-            matches!(named(stmt).as_slice(), [] | [_]) && named(stmt).iter().all(|v| v.kind() == "none")
+        "expression_statement" => match named(stmt).as_slice() {
+            [only] if only.kind() == "assignment" => assigned(*only).is_some_and(|v| is_empty(v, src)),
+            [only] => CONSTANTS.contains(&only.kind()),
+            _ => false,
+        },
+        "return_statement" => named(stmt).iter().all(|v| is_empty(*v, src)),
+        _ => false,
+    }
+}
+
+/// The value of an assignment, also of a chained one (`a = b = None`).
+fn assigned(assignment: Node) -> Option<Node> {
+    let right = assignment.child_by_field_name("right")?;
+    if right.kind() == "assignment" {
+        assigned(right)
+    } else {
+        Some(right)
+    }
+}
+
+/// A value that says nothing: `None`, `0`, `""`, `[]`, `{}`, `()`, `set()`, or several of them. Not
+/// `False`: that is how a check answers "no", and how a function says it failed.
+fn is_empty(value: Node, src: &[u8]) -> bool {
+    let parts = named(value);
+    match value.kind() {
+        "none" => true,
+        "integer" | "float" | "string" => is_falsy(value, src),
+        "list" | "dictionary" => parts.is_empty(),
+        "tuple" | "expression_list" | "parenthesized_expression" => parts.iter().all(|v| is_empty(*v, src)),
+        "call" => {
+            matches!(call_name(value, src), "dict" | "list" | "set" | "tuple" | "frozenset")
+                && value
+                    .child_by_field_name("arguments")
+                    .is_some_and(|args| args.kind() == "argument_list" && named(args).is_empty())
         }
         _ => false,
     }
+}
+
+fn is_suppress(with: Node, src: &[u8]) -> bool {
+    let clause = named(with).into_iter().find(|n| n.kind() == "with_clause");
+    clause.is_some_and(|clause| {
+        named(clause)
+            .iter()
+            .filter_map(|item| item.child_by_field_name("value"))
+            .any(|value| value.kind() == "call" && call_name(value, src) == "suppress")
+    })
 }
 
 fn is_falsy(value: Node, src: &[u8]) -> bool {

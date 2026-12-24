@@ -56,15 +56,15 @@ file, not a hidden failure.
 
 | What caught it | The report says | Listed as |
 | --- | --- | --- |
-| a broad `except` with only `pass`, `continue`, `break`, `return`, `return None`, or a string or `...` | silently ignored | swallowed |
+| a broad `except` that only skips the error (`pass`, `continue`, `break`, a string or `...`) or goes on with an empty value (returns or assigns `None`, `0`, `""`, `[]`, `{}`, `set()`, ...) | silently ignored | swallowed |
 | a broad `except` that calls `print(...)`, `sys.stdout.write` or `sys.stderr.write` | only printed the message; traceback lost | swallowed |
 | a broad `except` that calls `.error()`, `.warning()`, `.info()`, `.debug()`, `.critical()`, `.log()` or `warnings.warn()` without `exc_info` | logged the message only; traceback lost | swallowed |
 | a broad `except` that does anything else (returns a default, appends to a list, ...) | took a fallback path | swallowed |
-| any of these for specific exception types (`except KeyError: value = default`) | the same words | caught on purpose |
+| any of these for specific exception types (`except KeyError: value = default`) | the same words | caught on purpose, except [with `--strict`](#strict) |
 | an `except` that calls `.exception()`, passes `exc_info=...`, or uses `traceback.print_exc()` / `format_exc()` / `print_exception()` / `format_exception()` or `capture_exception()` | logged with traceback | caught on purpose |
 | an `except` with a `raise` that didn't run this time | did not reach its `raise` this time | swallowed if the clause is broad |
 | a `finally` block that runs `return`, `break` or `continue` (which discards the error) | dropped by a `finally` block | swallowed |
-| a `with` block whose context manager suppressed it (`contextlib.suppress`, ...) | suppressed by a `with` block | caught on purpose |
+| a `with` block whose context manager suppressed it (`contextlib.suppress`, ...) | suppressed by a `with` block | caught on purpose, except `suppress` [with `--strict`](#strict) |
 | the thread machinery: the error ended a thread while the rest of the program kept going | killed its thread | swallowed |
 | library code: the standard library, a framework, `concurrent.futures`, ... | caught inside library code, then why | by the same rules, read from the library's source |
 
@@ -79,6 +79,30 @@ These are never reported:
   still visible, and the new error is followed instead;
 - an error that crashes the script: that's the crash on the status line;
 - `StopIteration`, `StopAsyncIteration` and `GeneratorExit`, which are control flow.
+
+### Strict
+
+Naming a type says that the error was expected. It doesn't say that ignoring it was right:
+
+```python
+def pay(card):
+    try:
+        return charge(card)
+    except ConnectionError:
+        return None                 # the payment failed, and nobody will know
+```
+
+Narrowing `except Exception` to `except ConnectionError` satisfies a linter, and the error is lost just the
+same. With `--strict` (or `HUSHED_STRICT=1`), an error counts as swallowed whatever its type when your
+code
+
+- ignored it silently: the handler only skips it or goes on with an empty value, as in the first row of
+  the table above, or
+- dropped it with `contextlib.suppress`.
+
+A handler that does anything about the error still counts as on purpose: it logs or prints it, returns
+or assigns a real default, or returns `False` (that is how a check says no). Library code is judged as
+usual, because catching specific errors is part of how it works.
 
 ## Accepting errors you know about
 

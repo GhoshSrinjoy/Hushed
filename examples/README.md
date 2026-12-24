@@ -25,7 +25,7 @@ finished normally in 0.00s
 ✗ 1 error was swallowed (the run looked fine)
   FileNotFoundError: [Errno 2] No such file or directory: 'config.json'
       raised  load_config  quickstart.py:12
-      caught  load_config  quickstart.py:14  ← `except Exception` took a fallback path
+      caught  load_config  quickstart.py:14  ← `except Exception` silently ignored
   + 1 error was caught on purpose; show them with HUSHED_ALL=1
 
 Time per function  (includes the calls it makes)
@@ -81,7 +81,7 @@ crashed in 0.00s: KeyError: 'database_url' at connect (crash.py:20)
 ✗ 1 error was swallowed
   FileNotFoundError: [Errno 2] No such file or directory: 'config.json'
       raised  load_config  crash.py:13
-      caught  load_config  crash.py:15  ← `except Exception` took a fallback path
+      caught  load_config  crash.py:15  ← `except Exception` silently ignored
 
 Time per function  (includes the calls it makes)
       0.000s  load_config  1 call
@@ -97,7 +97,7 @@ warning: could not convert string to float: 'N/A'
 done: 3 records, total 14.49 USD
 
 ── hushed: examples/pipeline.py ────────────────────────────────────
-finished normally in 0.01s
+finished normally in 0.00s
 
 ✗ 3 errors were swallowed (the run looked fine)
   FileNotFoundError: [Errno 2] No such file or directory: 'settings.json'

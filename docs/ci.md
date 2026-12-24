@@ -14,6 +14,9 @@ Errors caught on purpose (by a handler for a specific exception type, logged wit
 suppressed with `contextlib.suppress`) never fail the build. See
 [the rules](report.md#when-an-error-counts-as-swallowed).
 
+Add `--strict` to also fail when a handler for a specific type silently ignored the error, like
+`except ConnectionError: return None` ([more](report.md#strict)).
+
 ## Start in a project that already swallows errors
 
 Write a baseline of the errors there are today and commit it. The build then fails only when a new one
