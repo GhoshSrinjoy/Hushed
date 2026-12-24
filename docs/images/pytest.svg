@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="706" height="254" viewBox="0 0 706 254" role="img" aria-label="pytest -q --hushed examples/shop">
+<rect width="100%" height="100%" rx="10" fill="#1e1f29"/>
+<circle cx="20" cy="20" r="6" fill="#ff5f57"/><circle cx="40" cy="20" r="6" fill="#febc2e"/><circle cx="60" cy="20" r="6" fill="#28c840"/>
+<text font-family="ui-monospace, 'Cascadia Mono', 'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="14" fill="#d8dae5" xml:space="preserve">
+<tspan x="20.0" y="58" textLength="16.9" lengthAdjust="spacing" fill="#7f849c">$ </tspan>
+<tspan x="36.9" y="58" textLength="269.8" lengthAdjust="spacing" fill="#d8dae5" font-weight="bold">pytest -q --hushed examples/shop</tspan>
+<tspan x="20.0" y="77" fill="#7bd88f">.</tspan>
+<tspan x="28.4" y="77" fill="#7bd88f">.</tspan>
+<tspan x="36.9" y="77" fill="#7bd88f">.</tspan>
+<tspan x="45.3" y="77" textLength="640.7" lengthAdjust="spacing" fill="#7bd88f">                                                                      [100%]</tspan>
+<tspan x="20.0" y="96" textLength="666.0" lengthAdjust="spacing">=================================== hushed ====================================</tspan>
+<tspan x="20.0" y="115" textLength="193.9" lengthAdjust="spacing" fill="#ff6b81" font-weight="bold">✗ 1 error was swallowed</tspan>
+<tspan x="213.9" y="115" textLength="160.2" lengthAdjust="spacing" fill="#ff6b81"> (the tests passed)</tspan>
+<tspan x="36.9" y="134" textLength="472.1" lengthAdjust="spacing" font-weight="bold">TypeError: can only concatenate str (not "float") to str</tspan>
+<tspan x="20.0" y="153" textLength="118.0" lengthAdjust="spacing" opacity="0.6">      raised  </tspan>
+<tspan x="138.0" y="153" textLength="202.3" lengthAdjust="spacing">send_receipt  shop.py:12</tspan>
+<tspan x="20.0" y="172" textLength="118.0" lengthAdjust="spacing" opacity="0.6">      caught  </tspan>
+<tspan x="138.0" y="172" textLength="202.3" lengthAdjust="spacing">checkout      shop.py:21</tspan>
+<tspan x="340.3" y="172" textLength="328.8" lengthAdjust="spacing" fill="#f5c66b">  ← `except Exception` silently ignored</tspan>
+<tspan x="20.0" y="191" textLength="118.0" lengthAdjust="spacing" opacity="0.6">      in      </tspan>
+<tspan x="138.0" y="191" textLength="227.6" lengthAdjust="spacing">test_shop.py::test_checkout</tspan>
+<tspan x="20.0" y="210" textLength="522.7" lengthAdjust="spacing" opacity="0.6">  + 1 error was caught on purpose; show them with --hushed-all</tspan>
+<tspan x="20.0" y="229" textLength="67.4" lengthAdjust="spacing" fill="#7bd88f" font-weight="bold">3 passed</tspan>
+<tspan x="87.4" y="229" textLength="75.9" lengthAdjust="spacing" fill="#7bd88f"> in 0.01s</tspan>
+</text>
+</svg>

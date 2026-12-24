@@ -2,19 +2,20 @@
 
     python scripts/make_screenshots.py
 
-Needs hushed built in place (`maturin develop`) or installed. Writes docs/images/*.svg.
+Needs hushed built in place (`maturin develop`) or installed, and pytest. Writes docs/images/*.svg.
 """
 import html
 import os
 import re
 import subprocess
-import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from update_docs import PROGRAMS, ROOT
+
 OUT = os.path.join(ROOT, "docs", "images")
 SHOTS = {
-    "run.svg": ["run", "examples/pipeline.py"],
-    "analyze.svg": ["analyze", "examples/pipeline.py"],
+    "pytest.svg": "pytest -q --hushed examples/shop",
+    "run.svg": "hushed run examples/pipeline.py",
+    "analyze.svg": "hushed analyze examples/pipeline.py",
 }
 
 FONT = "ui-monospace, 'Cascadia Mono', 'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace"
@@ -24,10 +25,11 @@ COLORS = {"31": "#ff6b81", "32": "#7bd88f", "33": "#f5c66b", "36": "#6fc3df"}
 ANSI = re.compile(r"\x1b\[([0-9;]*)m")
 
 
-def capture(args):
-    env = {**os.environ, "FORCE_COLOR": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
+def capture(command):
+    env = {**os.environ, "FORCE_COLOR": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1", "COLUMNS": "80"}
     env.pop("NO_COLOR", None)
-    proc = subprocess.run([sys.executable, "-m", "hushed", *args], cwd=ROOT, env=env,
+    program, *args = command.split()
+    proc = subprocess.run([*PROGRAMS[program], *args], cwd=ROOT, env=env,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
     return proc.stdout.strip("\n").splitlines()
 
@@ -88,8 +90,8 @@ def render(command, lines):
 
 def main():
     os.makedirs(OUT, exist_ok=True)
-    for name, args in SHOTS.items():
-        svg = render("hushed " + " ".join(args), capture(args))
+    for name, command in SHOTS.items():
+        svg = render(command, capture(command))
         with open(os.path.join(OUT, name), "w", encoding="utf-8", newline="\n") as f:
             f.write(svg)
         print("wrote", os.path.relpath(os.path.join(OUT, name), ROOT))

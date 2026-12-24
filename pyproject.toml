@@ -5,13 +5,13 @@ build-backend = "maturin"
 [project]
 name = "hushed"
 dynamic = ["version"]        # from Cargo.toml
-description = "Run a Python script unchanged and see what actually happened, including the errors it swallowed."
+description = "Find the errors your Python code swallowed: run your tests or any script unchanged and see what the except blocks hid."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Srinjoy Ghosh" }]
 requires-python = ">=3.12"
 dependencies = []
-keywords = ["exceptions", "error handling", "debugging", "profiling", "tracing", "sys.monitoring"]
+keywords = ["exceptions", "error handling", "swallowed exceptions", "pytest", "testing", "debugging", "tracing", "sys.monitoring"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
@@ -23,9 +23,11 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Rust",
     "Topic :: Software Development :: Debuggers",
     "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
 ]
 
 [project.urls]
