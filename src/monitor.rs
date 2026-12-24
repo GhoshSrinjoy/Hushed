@@ -17,7 +17,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 const MAX_PENDING: usize = 10_000;
@@ -56,11 +56,13 @@ struct Settled {
     tally: Tally,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Tally {
+    first: u64, // when it was first raised
     count: u64,
     message: String, // of the first one
     logged: bool,
+    tests: FxHashMap<Arc<str>, u64>, // -> when it was first raised there
 }
 
 /// What a code object is to hushed.
@@ -104,8 +106,9 @@ struct Pending {
     fate: Fate,
     behind: Vec<(usize, u64)>, // the followed exceptions that led to it: address and seq
     message: Option<String>,
-    logged: bool,     // has something printed or logged its traceback?
-    complained: bool, // did asyncio log it because nobody else took care of it?
+    test: Option<Arc<str>>, // the test it was raised in
+    logged: bool,           // has something printed or logged its traceback?
+    complained: bool,       // did asyncio log it because nobody else took care of it?
     seq: u64,
 }
 
@@ -132,6 +135,7 @@ struct State {
     gathers: FxHashMap<usize, At>, // address of the future `gather()` returned -> where it was called
     unwatched: FxHashMap<(String, At), u64>, // processes: what and where started -> how many
     seq: u64,
+    test: Option<Arc<str>>,           // the test that is running, under pytest
     exit: Option<(usize, Py<PyAny>)>, // a SystemExit on its way out: its address and its code
 }
 
@@ -182,15 +186,24 @@ impl State {
             Fate::Returned(at) => (Stop::Gather, at, p.exc_type),
             _ => return,
         };
-        let tally = self
-            .settled
-            .entry((p.exc_type, p.raised, stop, at, as_type))
-            .or_insert_with(|| Tally {
-                message: p.message.unwrap_or_default(),
-                ..Tally::default()
-            });
+        let key = (p.exc_type, p.raised, stop, at, as_type);
+        let tally = self.settled.entry(key).or_insert_with(|| Tally {
+            first: u64::MAX,
+            count: 0,
+            message: String::new(),
+            logged: false,
+            tests: FxHashMap::default(),
+        });
         tally.count += 1;
         tally.logged |= p.logged;
+        if p.seq < tally.first {
+            tally.first = p.seq; // they are settled in any order
+            tally.message = p.message.unwrap_or_default();
+        }
+        if let Some(test) = p.test {
+            let first = tally.tests.entry(test).or_insert(p.seq);
+            *first = p.seq.min(*first);
+        }
     }
 
     fn object(&self, py: Python<'_>, key: Key) -> Py<PyAny> {
@@ -351,6 +364,11 @@ impl Monitor {
         &self.roots
     }
 
+    /// The test that runs from now on, or None when none does.
+    pub fn set_test(&self, name: Option<String>) {
+        self.state().test = name.map(Arc::from);
+    }
+
     /// The code of the SystemExit that ended the program, if one did.
     pub fn exit_code(&self, py: Python<'_>) -> Option<Py<PyAny>> {
         self.state().exit.as_ref().map(|(_, code)| code.clone_ref(py))
@@ -392,6 +410,7 @@ impl Monitor {
             fate: Fate::Flying(flight),
             behind,
             message: None,
+            test: st.test.clone(),
             logged: false,
             complained: false,
             seq: 0,
@@ -480,7 +499,7 @@ impl Monitor {
             }
             Hook::Gather => {
                 let gather = frame.getattr("f_back")?;
-                let at = self.user_frame(&gather.getattr("f_back")?)?;
+                let at = self.at(&self.user_frame(&gather.getattr("f_back")?)?)?;
                 let future = args.get_item("self")?.as_ptr() as usize;
                 self.state().gathers.insert(future, at);
             }
@@ -506,7 +525,10 @@ impl Monitor {
             Hook::Worker => self.unwatched("worker process".into(), &frame)?,
             Hook::Subprocess => {
                 if let Some(command) = children::unwatched_python(&args, &self.roots)? {
-                    self.unwatched(command, &frame)?;
+                    // a library's own `python -c` is its own business
+                    if command != "python -c" || self.is_mine(&self.user_frame(&frame)?.getattr("f_code")?) {
+                        self.unwatched(command, &frame)?;
+                    }
                 }
             }
         }
@@ -515,24 +537,27 @@ impl Monitor {
 
     /// A process was started from this frame, and nobody watches it.
     fn unwatched(&self, what: String, frame: &Bound<'_, PyAny>) -> PyResult<()> {
-        let at = self.user_frame(frame)?;
+        let at = self.at(&self.user_frame(frame)?)?;
         *self.state().unwatched.entry((what, at)).or_insert(0) += 1;
         Ok(())
     }
 
-    /// Where the innermost of these frames that runs the user's code is, or else the first frame.
-    fn user_frame(&self, frame: &Bound<'_, PyAny>) -> PyResult<At> {
-        let mut found = frame.clone();
-        let mut next = Some(frame.clone());
-        while let Some(f) = next {
-            if self.is_mine(&f.getattr("f_code")?) {
-                found = f;
-                break;
+    /// The innermost of this frame and its callers that runs the user's code, or else this one.
+    fn user_frame<'py>(&self, frame: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let mut next = frame.clone();
+        while !next.is_none() {
+            if self.is_mine(&next.getattr("f_code")?) {
+                return Ok(next);
             }
-            next = Some(f.getattr("f_back")?).filter(|f| !f.is_none());
+            next = next.getattr("f_back")?;
         }
-        let offset = found.getattr("f_lasti")?.extract::<i64>()?;
-        let code = self.state().keep(&found.getattr("f_code")?);
+        Ok(frame.clone())
+    }
+
+    /// Where this frame is.
+    fn at(&self, frame: &Bound<'_, PyAny>) -> PyResult<At> {
+        let offset = frame.getattr("f_lasti")?.extract::<i64>()?;
+        let code = self.state().keep(&frame.getattr("f_code")?);
         Ok((code, u32::try_from(offset).unwrap_or(0)))
     }
 
@@ -562,6 +587,8 @@ impl Monitor {
             for key in keys {
                 st.settle(key);
             }
+            let mut settled: Vec<_> = st.settled.iter().collect();
+            settled.sort_by_key(|(_, tally)| tally.first);
             let codes: Vec<Py<PyAny>> = st
                 .codes
                 .values()
@@ -573,9 +600,8 @@ impl Monitor {
                 .iter()
                 .map(|(k, n)| (st.object(py, *k), *n, st.spent.get(k).copied().unwrap_or(0.0)))
                 .collect();
-            let settled: Vec<Settled> = st
-                .settled
-                .iter()
+            let settled: Vec<Settled> = settled
+                .into_iter()
                 .map(|(&(exc_type, raised, stop, caught, caught_type), tally)| Settled {
                     exc_type: st.object(py, exc_type),
                     raised: (st.object(py, raised.0), raised.1),
@@ -614,6 +640,8 @@ impl Monitor {
             }
         }
         for s in settled {
+            let mut tests: Vec<_> = s.tally.tests.iter().collect();
+            tests.sort_by_key(|(_, first)| **first);
             let caught = lines.place(s.caught.0.bind(py), s.caught.1)?;
             let bases: Vec<String> = s
                 .caught_type
@@ -635,9 +663,13 @@ impl Monitor {
                 stop: s.stop,
                 source: source_file(py, &caught.file),
                 caught,
+                tests: tests.into_iter().map(|(name, _)| name.to_string()).collect(),
             });
         }
-        Ok(records)
+        // two places in the same line are the same place in the report
+        let mut grouped = Records::default();
+        grouped.merge(records);
+        Ok(grouped)
     }
 }
 

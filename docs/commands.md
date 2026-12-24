@@ -1,7 +1,8 @@
 # Commands
 
 `hushed` has two commands. `python -m hushed ...` works the same as `hushed ...`. Instead of
-`hushed run`, a program can also [`import hushed`](#import-hushed).
+`hushed run`, a program can also [`import hushed`](#import-hushed), and tests can run with
+[`pytest --hushed`](pytest.md).
 
 ## `hushed run`
 

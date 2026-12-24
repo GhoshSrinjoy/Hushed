@@ -15,10 +15,11 @@ import update_docs  # noqa: E402
 TIMING_ROW = re.compile(r"^ +\d+\.\d+s  .*\n", re.M)  # their order shifts with the times
 CARETS = re.compile(r"^ *[~^]+ *\n", re.M)  # traceback markers differ between Python versions
 TIMES = re.compile(r"\d+\.\d+s")
+RULES = re.compile(r"={3,}")  # pytest's are one shorter on Windows
 
 
 def normalize(text):
-    return TIMES.sub("0.00s", CARETS.sub("", TIMING_ROW.sub("", text)))
+    return RULES.sub("===", TIMES.sub("0.00s", CARETS.sub("", TIMING_ROW.sub("", text))))
 
 
 class DocsTests(unittest.TestCase):

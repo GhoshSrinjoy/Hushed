@@ -4,6 +4,7 @@ use crate::baseline::Baseline;
 use crate::paths::{self, Roots};
 use crate::records::{Caught, Place, Records, Stop};
 use crate::source::{self, Handler, Parsed, Site};
+use indexmap::IndexSet;
 use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -31,6 +32,8 @@ pub struct Swallowed {
     pub accepted: Option<&'static str>, // what accepted an error that vanished: "comment" or "baseline"
     pub handler: Option<Handler>,
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tests: Option<IndexSet<String>>, // under pytest: the tests it happened in; none while importing
 }
 
 /// Processes that the program started and this run did not watch.
@@ -52,6 +55,12 @@ pub struct FunctionStats {
 
 #[derive(Debug, Serialize)]
 pub struct RunResult {
+    #[serde(skip)]
+    pub suite: bool, // is this a run of pytest, and are its tests known?
+    #[serde(skip)]
+    pub only_tests: bool, // did only the tests' own code run in the watched folders?
+    #[serde(skip)]
+    pub lost_workers: usize, // of pytest-xdist: they crashed
     pub target: String,
     pub status: &'static str, // "ok", "exit", "crash" or "interrupted"
     pub exit_code: i32,
@@ -77,6 +86,9 @@ impl Swallowed {
 impl RunResult {
     pub fn new(target: &str, timing: bool) -> Self {
         RunResult {
+            suite: false,
+            only_tests: false,
+            lost_workers: 0,
             target: target.to_owned(),
             status: "ok",
             exit_code: 0,
@@ -118,7 +130,11 @@ impl<'r> Judge<'r> {
     /// Fill `result` with what was recorded. "Never ran" covers the program's own `entry` file, or
     /// every watched file with `all`: a big program rarely runs all its code.
     pub fn fill(&mut self, result: &mut RunResult, records: &Records, entry: Option<&str>, all: bool) {
-        result.swallowed = records.caught.iter().map(|c| self.swallowed(c)).collect();
+        for c in records.caught.iter().filter(|c| !by_test_runner(c)) {
+            let mut swallowed = self.swallowed(c);
+            swallowed.tests = result.suite.then(|| c.tests.clone());
+            result.swallowed.push(swallowed);
+        }
         result.swallowed.sort_by_cached_key(|s| {
             (
                 !s.hidden,
@@ -145,6 +161,7 @@ impl<'r> Judge<'r> {
         // sorted as shown: one folder can appear under its link and its real path
         let shown: BTreeSet<String> = records.files.iter().map(|f| self.roots.display(f)).collect();
         result.files = shown.into_iter().collect();
+        result.only_tests = !records.tests.is_empty() && records.files.iter().all(|f| self.is_for_tests(f, records));
         if result.timing {
             self.functions(result, records);
             let entry = entry.map(|e| paths::normcase(&paths::absolute(e)));
@@ -152,6 +169,17 @@ impl<'r> Judge<'r> {
                 all || entry.as_deref() == Some(paths::normcase(&paths::absolute(file)).as_str())
             });
         }
+    }
+
+    /// Is this file one of the tests, or there only to help them?
+    fn is_for_tests(&self, file: &str, records: &Records) -> bool {
+        let shown = self.roots.display(file);
+        let mut parts = shown.rsplit('/');
+        let name = parts.next().unwrap_or_default();
+        records.tests.contains(&paths::normcase(file))
+            || name == "conftest.py"
+            || parts.any(|folder| folder == "tests" || folder == "test")
+            || name == "__init__.py" && std::fs::read_to_string(file).is_ok_and(|text| text.trim().is_empty())
     }
 
     fn functions(&self, result: &mut RunResult, records: &Records) {
@@ -261,6 +289,7 @@ impl<'r> Judge<'r> {
             logged,
             accepted: None,
             handler,
+            tests: None,
         };
         if hidden || swallowed.in_results() {
             let baseline = self.rules.baseline.as_ref();
@@ -288,6 +317,13 @@ impl<'r> Judge<'r> {
             .or_insert_with(|| source::parse(file, strict).ok())
             .as_ref()
     }
+}
+
+/// Did pytest or unittest catch it? Then the test failed, was skipped or expected the error, and
+/// they say so.
+fn by_test_runner(c: &Caught) -> bool {
+    let file = c.caught.file.replace('\\', "/");
+    file.contains("/_pytest/") || file.ends_with("/unittest/case.py")
 }
 
 /// Why the error counts as swallowed or not. `site` is what caught it, read from the source;

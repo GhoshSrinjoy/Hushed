@@ -152,8 +152,10 @@ fn run(py: Python<'_>, args: RunArgs) -> PyResult<i32> {
     }
     let _ = py.import("sys")?.getattr("stdout")?.call_method0("flush"); // the script's output first
     report::print_run(py, &result, args.all, args.top, &report::OPTIONS)?;
-    if let Err(e) = write_files(py, &result, json.as_deref(), new_baseline.as_deref()) {
-        return complain(py, &e);
+    match write_files(&result, json.as_deref(), new_baseline.as_deref()) {
+        Ok(None) => {}
+        Ok(Some(message)) => say(py, &message)?,
+        Err(e) => return complain(py, &e),
     }
     let hidden = result.swallowed.iter().any(|s| s.hidden);
     // errors just written to a baseline are accepted
@@ -211,24 +213,24 @@ fn python_files(path: &str) -> Vec<String> {
     found
 }
 
-/// Write the files a run was asked for: the JSON report and a new baseline.
+/// Write the files a run was asked for: the JSON report and a new baseline. Returns what to say
+/// about that.
 pub fn write_files(
-    py: Python<'_>,
     result: &RunResult,
     json: Option<&str>,
     new_baseline: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     if let Some(file) = json {
         write_json(file, &report::run_json(result))?;
     }
-    if let Some(file) = new_baseline {
-        let baseline = Baseline::of(&result.swallowed);
-        baseline.write(file)?;
-        let n = baseline.len();
-        let what = if n == 1 { "swallowed error" } else { "swallowed errors" };
-        let _ = say(py, &format!("wrote {n} {what} to {file}"));
-    }
-    Ok(())
+    let Some(file) = new_baseline else {
+        return Ok(None);
+    };
+    let baseline = Baseline::of(&result.swallowed);
+    baseline.write(file)?;
+    let n = baseline.len();
+    let what = if n == 1 { "swallowed error" } else { "swallowed errors" };
+    Ok(Some(format!("wrote {n} {what} to {file}")))
 }
 
 pub fn write_json(file: &str, data: &serde_json::Value) -> Result<(), String> {
@@ -236,7 +238,7 @@ pub fn write_json(file: &str, data: &serde_json::Value) -> Result<(), String> {
     std::fs::write(file, text + "\n").map_err(|e| format!("can't write {file}: {e}"))
 }
 
-fn say(py: Python<'_>, message: &str) -> PyResult<()> {
+pub fn say(py: Python<'_>, message: &str) -> PyResult<()> {
     let stderr = py.import("sys")?.getattr("stderr")?;
     stderr.call_method1("write", (format!("hushed: {message}\n"),))?;
     Ok(())

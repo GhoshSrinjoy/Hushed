@@ -24,9 +24,11 @@ pub enum Hook {
 }
 
 /// Functions known by module and name.
-const KNOWN: [(&str, &str, Hook); 7] = [
+const KNOWN: [(&str, &str, Hook); 8] = [
     ("traceback", "TracebackException.__init__", Hook::Traceback),
     ("rich.traceback", "Traceback.extract", Hook::Report),
+    // pytest reports every error it makes one of these of: failed tests, skipped ones, ...
+    ("_pytest._code.code", "ExceptionInfo.from_exc_info", Hook::Report),
     ("asyncio.tasks", "_GatheringFuture.__init__", Hook::Gather),
     ("asyncio.tasks", "gather.<locals>._done_callback", Hook::GatherDone),
     (

@@ -10,7 +10,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use pyo3::PyTypeInfo;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 const HOOKS: [(&str, &str); 4] = [
@@ -26,6 +26,9 @@ const TIMING_HOOKS: [(&str, &str); 5] = [
     ("PY_YIELD", "on_leave"),
     ("PY_UNWIND", "on_unwind"),
 ];
+
+/// Is `run` running a program?
+pub static RUNNING: AtomicBool = AtomicBool::new(false);
 
 pub struct Options {
     pub target: String,
@@ -195,6 +198,7 @@ pub fn run(py: Python<'_>, opts: &Options) -> PyResult<(RunResult, bool)> {
     }
 
     let watch = Watch::start(py, &opts.roots, opts.timing)?;
+    RUNNING.store(true, Ordering::Relaxed);
     let (sys_path, saved_argv) = (sys.getattr("path")?, sys.getattr("argv")?);
     let saved_path0 = sys_path.get_item(0)?;
     sys.setattr(

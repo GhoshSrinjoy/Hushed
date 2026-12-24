@@ -27,6 +27,8 @@ First release as `hushed`.
 - Accept errors you know about: `# hushed: ignore` on an `except` line (or `# hushed: ignore[OSError]`
   for some types only), or a baseline of everything swallowed today (`--write-baseline`, `--baseline`),
   so that only new errors count.
+- `pytest --hushed` reports the errors that the code under test swallowed, and the test each one happened
+  in; `--hushed-fail` fails the run. It works with pytest-xdist.
 - `import hushed` at the top of a program gives the same report when the program exits, without
   changing how it is started. Options are environment variables (`HUSHED_JSON`, `HUSHED_ALL`, ...),
   and `HUSHED=0` turns it off.

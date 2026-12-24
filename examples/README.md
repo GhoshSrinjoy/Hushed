@@ -5,6 +5,7 @@
 | [`quickstart.py`](quickstart.py) | `import hushed`: one line at the top, and the report when the program exits |
 | [`app/`](app/main.py) | `import hushed` in an app with several modules and a thread pool |
 | [`crash.py`](crash.py) | a crash whose real cause was swallowed earlier |
+| [`shop/`](shop/shop.py) | `pytest --hushed`: tests that pass although the code is broken |
 | [`pipeline.py`](pipeline.py) | `hushed run`: watching a script without changing it |
 | [`check_report.py`](check_report.py) | reading the JSON report from Python, for example to fail a CI job |
 
@@ -87,6 +88,24 @@ Time per function  (includes the calls it makes)
       0.000s  load_config  1 call
       0.000s  connect      1 call
 ```
+
+## shop/
+
+<!-- output: pytest -q --hushed examples/shop -->
+```text
+$ pytest -q --hushed examples/shop
+...                                                                      [100%]
+=================================== hushed ====================================
+✗ 1 error was swallowed (the tests passed)
+  TypeError: can only concatenate str (not "float") to str
+      raised  send_receipt  shop.py:12
+      caught  checkout      shop.py:21  ← `except Exception` silently ignored
+      in      test_shop.py::test_checkout
+  + 1 error was caught on purpose; show them with --hushed-all
+3 passed in 0.01s
+```
+
+Every receipt fails, and `checkout` hides it. More in [Using hushed with pytest](../docs/pytest.md).
 
 ## pipeline.py
 

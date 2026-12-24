@@ -1,7 +1,16 @@
 # Using hushed in CI
 
-Scripts that swallow errors pass in CI too: they exit 0. hushed can turn swallowed errors into a
-failing build, and keep a JSON report of what happened.
+Scripts that swallow errors pass in CI too: they exit 0, and their tests are green. hushed can turn
+swallowed errors into a failing build, and keep a JSON report of what happened.
+
+## Fail the tests when they hide errors
+
+```bash
+pytest --hushed-fail
+```
+
+The run fails when the code under test swallowed an error, even if every test passed, and the report
+names the test. See [Using hushed with pytest](pytest.md).
 
 ## Fail a job that swallows errors
 
@@ -26,6 +35,9 @@ appears:
 hushed run --write-baseline hushed-baseline.json nightly_job.py                    # once
 hushed run --baseline hushed-baseline.json --fail-on-swallowed nightly_job.py      # in CI
 ```
+
+For tests, that's `pytest --hushed-write-baseline hushed-baseline.json` once, and
+`pytest --hushed-fail --hushed-baseline hushed-baseline.json` in CI.
 
 To accept a single handler for good, put `# hushed: ignore` on its `except` line. Both are described in
 [Accepting errors you know about](report.md#accepting-errors-you-know-about).

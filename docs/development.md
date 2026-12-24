@@ -7,7 +7,7 @@ You need Rust (<https://rustup.rs>) and Python 3.12 or newer.
 ```bash
 python -m venv .venv
 source .venv/bin/activate              # Windows: .venv\Scripts\activate
-pip install maturin
+pip install maturin pytest pytest-xdist
 maturin develop --release              # compile the Rust part into the package
 ```
 
@@ -23,7 +23,8 @@ cargo clippy --release -- -D warnings  # lints
 
 The tests run `python -m hushed` from an empty folder. If the Rust part was built into the checkout,
 they use the checkout; otherwise they use the installed package. CI runs them on Linux, macOS and
-Windows with Python 3.12, 3.13 and 3.14 (see `.github/workflows/ci.yml`).
+Windows with Python 3.12, 3.13 and 3.14 (see `.github/workflows/ci.yml`). Without pytest and
+pytest-xdist, the tests of the pytest plugin are skipped.
 
 ## Screenshots and example output
 
@@ -46,6 +47,7 @@ Run both after changing the report or the examples. Times change from run to run
 | `src/monitor.rs` | the hooks that run on every call, return and exception |
 | `src/hooks.rs` | library functions that say what became of an error |
 | `src/children.rs` | which subprocesses run the user's Python code |
+| `src/suite.rs` | `pytest --hushed`: one report for a whole test run, also with several processes |
 | `src/records.rs` | what a run recorded, as plain data |
 | `src/judge.rs` | the rules: which of the recorded errors were swallowed, and why |
 | `src/baseline.rs` | the file of accepted errors |
@@ -53,6 +55,7 @@ Run both after changing the report or the examples. Times change from run to run
 | `src/report.rs` | text and JSON output |
 | `src/paths.rs` | which files count as the user's code |
 | `hushed/` | the Python package: just the launcher, and the call that starts `import hushed` |
+| `pytest_hushed/` | the pytest plugin, a package of its own because importing `hushed` starts watching |
 | `tests/` | end-to-end tests and their fixtures |
 | `examples/` | example scripts used in the docs (`examples/README.md` lists them) |
 | `scripts/` | maintenance scripts |

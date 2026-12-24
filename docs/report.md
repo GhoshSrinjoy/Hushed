@@ -30,6 +30,7 @@ outside hushed would have shown a problem. Each entry looks like this:
   from C code (`int("x")`, `json.loads(...)`), it's the line in your code that made the call.
 - **caught** is the `except` clause that actually matched. Python itself reports the first clause
   of a `try`, so hushed works out which clause applies from the exception's class.
+- With [`pytest --hushed`](pytest.md), **in** names the test the error happened in.
 
 **Returned by `gather()`.** Errors that `asyncio.gather(..., return_exceptions=True)` returned like
 results, and that nothing raised or logged after that. hushed can't tell whether the code looked at
@@ -113,6 +114,8 @@ off, doesn't count.
   still visible, and the new error is followed instead. If a library turned your error into its own
   and dropped that one before your code saw it, your error is the one listed;
 - an error that crashes the script: that's the crash on the status line;
+- an error that pytest or `unittest` caught: the test failed, was skipped or expected the error
+  (`pytest.raises`), and they say so themselves;
 - `StopIteration`, `StopAsyncIteration` and `GeneratorExit`, which are control flow.
 
 ### Strict
@@ -253,6 +256,7 @@ With `-v` the report also lists the `print()` calls and the assigned variable na
 | `swallowed[].logged` | `true` if its traceback was logged or printed at least once |
 | `swallowed[].accepted` | `"comment"` or `"baseline"` for an accepted error, else `null` |
 | `swallowed[].handler` | the `except` clause that caught it (also in library code); `verdict`, what its own code does, is one of `ignored`, `printed`, `logged-message`, `logged`, `fallback`, `reraised`, and `accepts` lists the types its `# hushed: ignore` comment names (`"*"` for all) |
+| `swallowed[].tests` | only with `pytest --hushed-json`: the tests it happened in, in order; empty when it happened outside a test |
 | `not_watched[]` | processes that weren't watched: `what` (`"worker process"`, `"forked process"`, or a command like `"python job.py"`), `count`, and where they were `started` |
 | `files` | the watched files that ran code |
 | `summary` | how many errors were swallowed (`hidden_errors`), returned by `gather()` and never raised or logged, accepted, and caught on purpose |

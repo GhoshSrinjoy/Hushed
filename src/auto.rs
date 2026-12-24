@@ -55,10 +55,10 @@ impl Session {
             .fill(py, &mut result, &self.rules, self.entry.as_deref(), self.show_all)?;
         let _ = py.import("sys")?.getattr("stdout")?.call_method0("flush"); // the program's output first
         report::print_run(py, &result, self.show_all, self.top, &report::VARIABLES)?;
-        if let Err(e) = cli::write_files(py, &result, self.json.as_deref(), self.new_baseline.as_deref()) {
-            cli::complain(py, &e)?;
+        match cli::write_files(&result, self.json.as_deref(), self.new_baseline.as_deref()) {
+            Ok(None) => Ok(()),
+            Ok(Some(message)) | Err(message) => cli::say(py, &message),
         }
-        Ok(())
     }
 
     /// Stop watching without a report.

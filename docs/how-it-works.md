@@ -46,7 +46,7 @@ arguments from its frame. It doesn't replace or wrap anything.
 | --- | --- |
 | `traceback.TracebackException` | the traceback is being formatted: by `logging`, `traceback.print_exc()`, `unittest`, ... |
 | `capture_exception`, `format_exception` and `print_exception` in any library, and `rich.traceback.Traceback.extract` | an error tracker or a logging library has the error |
-
+| `_pytest`'s `ExceptionInfo.from_exc_info` | pytest is reporting the error: a failed test, a skipped one, ... |
 | `asyncio.gather` | which errors it returned as results, and where it was called |
 | the event loop's `default_exception_handler` | asyncio logged an error itself because nobody awaited its task |
 | `multiprocessing`'s `start()`, `subprocess.Popen` | the program started another process |
