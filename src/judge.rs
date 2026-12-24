@@ -1,0 +1,239 @@
+//! Turn what a run recorded into a report: which errors were swallowed, by what, and why.
+
+use crate::paths::{self, Roots};
+use crate::records::{Caught, Place, Records};
+use crate::source::{self, Handler, Parsed, Site};
+use serde::Serialize;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Location {
+    pub file: String,
+    pub line: usize,
+    pub function: String,
+}
+
+/// Exceptions with the same type, raise point and catch point, after which the run went on.
+#[derive(Debug, Serialize)]
+pub struct Swallowed {
+    #[serde(rename = "type")]
+    pub exc_type: String,
+    pub message: String, // of the first occurrence
+    pub count: u64,
+    pub raised: Location,
+    pub caught: Location,
+    pub kind: &'static str, // "except", "with", "finally", "thread", "library" or "unknown"
+    pub hidden: bool,       // true: the error vanished; false: caught on purpose and handled visibly
+    pub handler: Option<Handler>,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FunctionStats {
+    pub function: String,
+    pub file: String,
+    pub line: usize,
+    pub calls: u64,
+    pub seconds: f64, // inclusive; recursive calls are not double counted
+}
+
+#[derive(Debug, Serialize)]
+pub struct RunResult {
+    pub target: String,
+    pub status: &'static str, // "ok", "exit", "crash" or "interrupted"
+    pub exit_code: i32,
+    pub seconds: f64,
+    pub timing: bool,
+    pub error: Option<String>,
+    pub error_at: Option<Location>,
+    pub swallowed: Vec<Swallowed>,
+    pub functions: Vec<FunctionStats>,
+    pub never_ran: Vec<Location>,
+    pub files: Vec<String>,
+}
+
+impl RunResult {
+    pub fn new(target: &str, seconds: f64, timing: bool) -> Self {
+        RunResult {
+            target: target.to_owned(),
+            status: "ok",
+            exit_code: 0,
+            seconds,
+            timing,
+            error: None,
+            error_at: None,
+            swallowed: Vec::new(),
+            functions: Vec::new(),
+            never_ran: Vec::new(),
+            files: Vec::new(),
+        }
+    }
+}
+
+pub struct Judge<'r> {
+    roots: &'r Roots,
+    parsed: HashMap<String, Option<Parsed>>,
+}
+
+impl<'r> Judge<'r> {
+    pub fn new(roots: &'r Roots) -> Self {
+        Judge {
+            roots,
+            parsed: HashMap::new(),
+        }
+    }
+
+    /// Fill `result` with what was recorded. "Never ran" covers the program's own `entry` file, or
+    /// every watched file with `all`: a big program rarely runs all its code.
+    pub fn fill(&mut self, result: &mut RunResult, records: &Records, entry: Option<&str>, all: bool) {
+        result.swallowed = records.caught.iter().map(|c| self.swallowed(c)).collect();
+        result.swallowed.sort_by_cached_key(|s| {
+            (
+                !s.hidden,
+                Reverse(s.count),
+                s.raised.file.clone(),
+                s.raised.line,
+                s.caught.file.clone(),
+                s.caught.line,
+            )
+        });
+        // sorted as shown: one folder can appear under its link and its real path
+        let shown: BTreeSet<String> = records.files.iter().map(|f| self.roots.display(f)).collect();
+        result.files = shown.into_iter().collect();
+        if result.timing {
+            self.functions(result, records);
+            let entry = entry.map(|e| paths::normcase(&paths::absolute(e)));
+            self.never_ran(result, records, |file| {
+                all || entry.as_deref() == Some(paths::normcase(&paths::absolute(file)).as_str())
+            });
+        }
+    }
+
+    fn functions(&self, result: &mut RunResult, records: &Records) {
+        result.functions = records
+            .ran
+            .iter()
+            .map(|r| FunctionStats {
+                function: r.place.function.clone(),
+                file: self.roots.display(&r.place.file),
+                line: r.place.line,
+                calls: r.calls,
+                seconds: r.seconds,
+            })
+            .collect();
+        result.functions.sort_by(|a, b| {
+            b.seconds
+                .total_cmp(&a.seconds)
+                .then_with(|| (&a.file, a.line).cmp(&(&b.file, b.line)))
+        });
+    }
+
+    fn never_ran(&mut self, result: &mut RunResult, records: &Records, listed: impl Fn(&str) -> bool) {
+        let executed: HashSet<(String, &str, usize)> = records
+            .ran
+            .iter()
+            .map(|r| (paths::normcase(&r.place.file), r.place.function.as_str(), r.place.line))
+            .collect();
+        for file in records.files.iter().filter(|f| listed(f)) {
+            let key = paths::normcase(file);
+            let shown = self.roots.display(file);
+            let Some(parsed) = self.parsed(file) else { continue };
+            let missing = parsed.report.functions.iter().filter(|f| {
+                !f.decorators
+                    .iter()
+                    .any(|d| d.ends_with("overload") || d.ends_with("abstractmethod"))
+                    && ![f.line, f.first_line]
+                        .iter()
+                        .any(|l| executed.contains(&(key.clone(), f.qualname.as_str(), *l)))
+            });
+            result.never_ran.extend(missing.map(|f| Location {
+                file: shown.clone(),
+                line: f.line,
+                function: f.qualname.clone(),
+            }));
+        }
+        result
+            .never_ran
+            .sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
+    }
+
+    fn swallowed(&mut self, c: &Caught) -> Swallowed {
+        let raised = self.location(&c.raised);
+        let mut caught = self.location(&c.caught);
+        let mine = self.roots.is_mine(&c.caught.file);
+        if let Some(path) = c.source.as_ref().filter(|p| **p != c.caught.file) {
+            caught.file = self.roots.display(path); // a frozen module: show its real file
+        }
+        // library handlers are judged by the same rules, from the library's source
+        let bases: HashSet<&str> = c.bases.iter().map(String::as_str).collect();
+        let parsed = c.source.as_ref().and_then(|path| self.parsed(path));
+        let (site, hidden, handler) = match parsed.map(|p| p.catch_site(c.caught.line, &bases)) {
+            Some(Site::Finally) => ("finally", true, None),
+            Some(Site::With) => ("with", false, None),
+            Some(Site::Except(h)) => (
+                "except",
+                h.hides_errors || (h.verdict == "reraised" && h.broad),
+                Some(h.clone()),
+            ),
+            _ => ("unknown", false, None),
+        };
+        let kind = if mine {
+            site
+        } else if Path::new(&c.caught.file)
+            .file_name()
+            .is_some_and(|n| n == "threading.py")
+        {
+            "thread"
+        } else {
+            "library"
+        };
+        if let Some(h) = &handler {
+            caught.line = h.line; // the clause that matched, not the first clause of the try
+        }
+        Swallowed {
+            exc_type: c.exc_type.clone(),
+            message: c.message.clone(),
+            count: c.count,
+            reason: reason(kind, site, handler.as_ref()),
+            raised,
+            caught,
+            kind,
+            hidden,
+            handler,
+        }
+    }
+
+    fn location(&self, place: &Place) -> Location {
+        Location {
+            file: self.roots.display(&place.file),
+            line: place.line,
+            function: place.function.clone(),
+        }
+    }
+
+    fn parsed(&mut self, file: &str) -> Option<&Parsed> {
+        self.parsed
+            .entry(file.to_owned())
+            .or_insert_with(|| source::parse(file).ok())
+            .as_ref()
+    }
+}
+
+/// Why the error counts as swallowed or not. `site` is what caught it, read from the source.
+fn reason(kind: &str, site: &str, handler: Option<&Handler>) -> String {
+    let judged = match (site, handler) {
+        ("except", Some(h)) if h.verdict == "reraised" => format!("`{}` did not reach its `raise` this time", h.clause),
+        ("except", Some(h)) => format!("`{}` {}", h.clause, source::verdict_text(h.verdict)),
+        ("with", _) => "suppressed by a `with` block".into(),
+        ("finally", _) => "dropped by a `finally` block (return/break/continue inside it)".into(),
+        _ if kind == "library" => return "caught inside library code (source not available)".into(),
+        _ => "caught (source not available)".into(),
+    };
+    match kind {
+        "thread" => "killed its thread; the rest of the program kept going".into(),
+        "library" => format!("caught inside library code: {judged}"),
+        _ => judged,
+    }
+}

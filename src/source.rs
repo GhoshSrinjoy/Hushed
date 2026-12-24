@@ -153,7 +153,7 @@ impl Parsed {
     /// Find the construct that caught an exception at `line`. Python reports the first clause of a
     /// try statement as the catch point even when a later clause matched, so the clause is picked
     /// by matching the exception's class names (`type_names`: every class in its MRO).
-    pub fn catch_site(&self, line: usize, type_names: &HashSet<String>) -> Site<'_> {
+    pub fn catch_site(&self, line: usize, type_names: &HashSet<&str>) -> Site<'_> {
         let mut innermost: Option<Node> = None;
         let mut stack = vec![self.tree.root_node()];
         while let Some(n) = stack.pop() {
@@ -191,10 +191,12 @@ impl Parsed {
         }
     }
 
-    fn matches(&self, clause: Node, type_names: &HashSet<String>) -> bool {
+    fn matches(&self, clause: Node, type_names: &HashSet<&str>) -> bool {
         match caught_types(clause) {
             None => true,
-            Some(expr) => identifiers(expr, &self.source).iter().any(|n| type_names.contains(n)),
+            Some(expr) => identifiers(expr, &self.source)
+                .iter()
+                .any(|n| type_names.contains(n.as_str())),
         }
     }
 }

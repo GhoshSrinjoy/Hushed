@@ -6,9 +6,10 @@
 //! monitor. Only the main process reports: forked and `multiprocessing` children stay quiet.
 
 use crate::cli;
+use crate::judge::RunResult;
 use crate::paths;
 use crate::report;
-use crate::tracer::{RunResult, Watch};
+use crate::tracer::Watch;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::path::Path;

@@ -2,8 +2,8 @@
 //! writing to a terminal. Text goes through Python's own sys.stdout/sys.stderr, so it stays in
 //! order with the script's output.
 
+use crate::judge::{RunResult, Swallowed};
 use crate::source::{verdict_text, FileReport, Function};
-use crate::tracer::{RunResult, Swallowed};
 use indexmap::IndexMap;
 use pyo3::prelude::*;
 use pyo3::types::PyString;

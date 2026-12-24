@@ -6,11 +6,13 @@
 //! code may switch threads.
 
 use crate::paths::Roots;
+use crate::records::{Caught, Place, Ran, Records};
 use pyo3::exceptions::PySystemExit;
 use pyo3::intern;
 use pyo3::prelude::*;
 use rustc_hash::FxHashMap;
 use std::cell::Cell;
+use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
@@ -37,20 +39,13 @@ fn thread_key() -> u64 {
     })
 }
 
-/// What a run recorded, handed to the tracer once monitoring has stopped.
-pub struct Recorded {
-    pub codes: Vec<(Py<PyAny>, bool)>, // every classified code object -> is it the user's
-    pub calls: Vec<(Py<PyAny>, u64, f64)>, // code, calls, seconds in outermost activations
-    pub settled: Vec<Settled>,
-}
-
 /// Exceptions with the same class, raise point and catch point, after which the run went on.
-pub struct Settled {
-    pub exc_type: Py<PyAny>,
-    pub raised: (Py<PyAny>, u32),
-    pub caught: (Py<PyAny>, u32),
-    pub count: u64,
-    pub message: String,
+struct Settled {
+    exc_type: Py<PyAny>,
+    raised: (Py<PyAny>, u32),
+    caught: (Py<PyAny>, u32),
+    count: u64,
+    message: String,
 }
 
 #[derive(Default)]
@@ -263,21 +258,26 @@ impl Monitor {
         st.follow(key, exc_type, origin, raised);
     }
 
-    /// Settle every exception still being followed and copy out what was recorded.
-    pub fn take(&self, py: Python<'_>) -> Recorded {
-        let mut st = self.state();
-        let keys: Vec<usize> = st.pending.keys().copied().collect();
-        for key in keys {
-            st.settle(key);
-        }
-        Recorded {
-            codes: st.codes.values().map(|(c, mine)| (c.clone_ref(py), *mine)).collect(),
-            calls: st
+    /// Settle every exception still being followed and return what was recorded, as plain data.
+    pub fn take(&self, py: Python<'_>) -> PyResult<Records> {
+        let (codes, calls, settled) = {
+            let mut st = self.state();
+            let keys: Vec<usize> = st.pending.keys().copied().collect();
+            for key in keys {
+                st.settle(key);
+            }
+            let codes: Vec<Py<PyAny>> = st
+                .codes
+                .values()
+                .filter(|(_, mine)| *mine)
+                .map(|(c, _)| c.clone_ref(py))
+                .collect();
+            let calls: Vec<(Py<PyAny>, u64, f64)> = st
                 .calls
                 .iter()
                 .map(|(k, n)| (st.object(py, *k), *n, st.spent.get(k).copied().unwrap_or(0.0)))
-                .collect(),
-            settled: st
+                .collect();
+            let settled: Vec<Settled> = st
                 .settled
                 .iter()
                 .map(|(&(t, rc, ro, cc, co), (count, msg))| Settled {
@@ -287,8 +287,44 @@ impl Monitor {
                     count: *count,
                     message: msg.clone(),
                 })
-                .collect(),
+                .collect();
+            (codes, calls, settled)
+        };
+        let mut lines = Lines::default();
+        let mut records = Records::default();
+        for code in &codes {
+            records.files.insert(info(code.bind(py))?.0);
         }
+        for (code, calls, seconds) in &calls {
+            let code = code.bind(py);
+            // named functions only: not module bodies, lambdas or generator expressions
+            if !code.getattr("co_name")?.extract::<String>()?.starts_with('<') {
+                let (file, function, line) = info(code)?;
+                records.ran.push(Ran {
+                    place: Place { file, line, function },
+                    calls: *calls,
+                    seconds: *seconds,
+                });
+            }
+        }
+        for s in settled {
+            let caught = lines.place(s.caught.0.bind(py), s.caught.1)?;
+            let exc_type = s.exc_type.bind(py);
+            records.caught.push(Caught {
+                exc_type: exc_type.getattr("__name__")?.extract()?,
+                bases: exc_type
+                    .getattr("__mro__")?
+                    .try_iter()?
+                    .filter_map(|c| c.ok()?.getattr("__name__").ok()?.extract().ok())
+                    .collect(),
+                message: s.message,
+                count: s.count,
+                raised: lines.place(s.raised.0.bind(py), s.raised.1)?,
+                source: source_file(py, &caught.file),
+                caught,
+            });
+        }
+        Ok(records)
     }
 }
 
@@ -437,4 +473,51 @@ impl Monitor {
         }
         py.None()
     }
+}
+
+// ---------------------------------------------------------------- from Python objects to plain data
+
+/// Finds the line of an instruction, with each code object's `co_lines()` read once.
+#[derive(Default)]
+struct Lines(FxHashMap<Key, Vec<(usize, usize, Option<usize>)>>);
+
+impl Lines {
+    fn place(&mut self, code: &Bound<'_, PyAny>, offset: u32) -> PyResult<Place> {
+        let (file, function, first) = info(code)?;
+        let table = match self.0.entry(code.as_ptr() as Key) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let mut table = Vec::new();
+                for item in code.call_method0("co_lines")?.try_iter()? {
+                    table.push(item?.extract()?);
+                }
+                e.insert(table)
+            }
+        };
+        let line = table
+            .iter()
+            .find(|(_, end, line)| *end > offset as usize && line.is_some())
+            .and_then(|(_, _, line)| *line)
+            .unwrap_or(first);
+        Ok(Place { file, line, function })
+    }
+}
+
+/// (co_filename, co_qualname, co_firstlineno)
+pub fn info(code: &Bound<'_, PyAny>) -> PyResult<(String, String, usize)> {
+    Ok((
+        code.getattr("co_filename")?.extract()?,
+        code.getattr("co_qualname")?.extract()?,
+        code.getattr("co_firstlineno")?.extract()?,
+    ))
+}
+
+/// The source file of a code object: its own or, for a frozen standard library module
+/// (`<frozen _collections_abc>`), the module's `__file__`.
+fn source_file(py: Python<'_>, file: &str) -> Option<String> {
+    let Some(name) = file.strip_prefix("<frozen ").and_then(|n| n.strip_suffix('>')) else {
+        return Some(file.to_owned());
+    };
+    let module = py.import("sys").ok()?.getattr("modules").ok()?.get_item(name).ok()?;
+    module.getattr("__file__").ok()?.extract().ok()
 }

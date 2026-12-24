@@ -4,8 +4,10 @@
 
 mod auto;
 mod cli;
+mod judge;
 mod monitor;
 mod paths;
+mod records;
 mod report;
 mod source;
 mod tracer;
