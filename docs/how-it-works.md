@@ -49,6 +49,7 @@ arguments from its frame. It doesn't replace or wrap anything.
 
 | `asyncio.gather` | which errors it returned as results, and where it was called |
 | the event loop's `default_exception_handler` | asyncio logged an error itself because nobody awaited its task |
+| `multiprocessing`'s `start()`, `subprocess.Popen` | the program started another process |
 
 They are found by their code object, so a function of yours with the same name isn't mistaken for one,
 and if a library changes, the worst case is that its handlers are judged by their source alone.
@@ -80,7 +81,9 @@ rounding error. `--exceptions-only` costs nothing measurable, because exceptions
 
 ## Limitations
 
-- Only the main process is watched, not subprocesses or `multiprocessing` workers.
+- Only the main process is watched. The report names the worker processes and Python programs of
+  yours that ran without it. A script started with `subprocess` can report its own errors with
+  `import hushed` as its first line.
 - With `import hushed`, code that ran before the import isn't watched. If the program ends with
   `os._exit()` or is killed, no report is printed, because `atexit` handlers don't run.
 - An error caught inside C code (for example `hasattr()`, or `getattr()` with a default) never

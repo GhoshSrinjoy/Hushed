@@ -44,9 +44,18 @@ pub struct Ran {
     pub seconds: f64, // in its outermost activations
 }
 
+/// Processes that the program started and this run did not watch.
+#[derive(Clone, Debug)]
+pub struct Unwatched {
+    pub what: String, // "worker process", "forked process", or a Python command
+    pub count: u64,
+    pub started: Place,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Records {
     pub caught: Vec<Caught>,
     pub ran: Vec<Ran>,
     pub files: BTreeSet<String>, // the user's files that ran code
+    pub unwatched: Vec<Unwatched>,
 }

@@ -2,7 +2,7 @@
 
 ## Reading `hushed run`
 
-The report has up to six parts, written to stderr after the script ends.
+The report has up to seven parts, written to stderr after the script ends.
 
 **Status line.** One of:
 
@@ -34,6 +34,10 @@ outside hushed would have shown a problem. Each entry looks like this:
 **Returned by `gather()`.** Errors that `asyncio.gather(..., return_exceptions=True)` returned like
 results, and that nothing raised or logged after that. hushed can't tell whether the code looked at
 them, so it lists them without counting them as swallowed.
+
+**Not watched.** Processes the program started that hushed did not see into: `multiprocessing` and
+`ProcessPoolExecutor` workers, forked children, and Python programs of yours started with `subprocess`.
+Errors swallowed there are not in the report, so it doesn't end in a "✓ no swallowed errors".
 
 **Caught on purpose.** Errors that were expected or handled visibly (caught by a handler for a
 specific type, logged with a traceback, or suppressed), counted on one line. Use `--all` to list
@@ -226,6 +230,7 @@ With `-v` the report also lists the `print()` calls and the assigned variable na
         "reason": "`except Exception` only printed the message; traceback lost"
       }
     ],
+    "not_watched": [],
     "functions": [{"function": "main", "file": "pipeline.py", "line": 38, "calls": 1, "seconds": 0.0004}],
     "never_ran": [],
     "files": ["pipeline.py"],
@@ -247,6 +252,7 @@ With `-v` the report also lists the `print()` calls and the assigned variable na
 | `swallowed[].logged` | `true` if its traceback was logged or printed at least once |
 | `swallowed[].accepted` | `"comment"` or `"baseline"` for an accepted error, else `null` |
 | `swallowed[].handler` | the `except` clause that caught it (also in library code); `verdict`, what its own code does, is one of `ignored`, `printed`, `logged-message`, `logged`, `fallback`, `reraised`, and `accepts` lists the types its `# hushed: ignore` comment names (`"*"` for all) |
+| `not_watched[]` | processes that weren't watched: `what` (`"worker process"`, `"forked process"`, or a command like `"python job.py"`), `count`, and where they were `started` |
 | `files` | the watched files that ran code |
 | `summary` | how many errors were swallowed (`hidden_errors`), returned by `gather()` and never raised or logged, accepted, and caught on purpose |
 

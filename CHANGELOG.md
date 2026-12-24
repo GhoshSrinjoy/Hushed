@@ -20,6 +20,8 @@ First release as `hushed`.
   (Flask, `unittest`, ...) or an error tracker did it for the handler.
 - Errors in asyncio tasks: one that ended a task nobody awaited counts as swallowed, and one that
   `gather(return_exceptions=True)` returned is listed when nothing raised or logged it.
+- The report names the worker processes, forked children and Python subprocesses it did not see into,
+  instead of ending in "no swallowed errors".
 - Accept errors you know about: `# hushed: ignore` on an `except` line (or `# hushed: ignore[OSError]`
   for some types only), or a baseline of everything swallowed today (`--write-baseline`, `--baseline`),
   so that only new errors count.

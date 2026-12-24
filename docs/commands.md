@@ -99,7 +99,8 @@ are listed as never run.
 It watches the same code `hushed run` would: the folder of the script Python was started with, or
 the current directory for `python -m`. It never changes the program's exit code. Inside
 `hushed run` the import does nothing, so the report isn't printed twice. `multiprocessing` workers
-and forked children don't print reports of their own.
+and forked children don't print reports of their own; the report [says](report.md) that they weren't
+watched.
 
 Its options are environment variables, so they can be changed without touching the code:
 

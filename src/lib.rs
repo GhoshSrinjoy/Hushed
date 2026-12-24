@@ -4,6 +4,7 @@
 
 mod auto;
 mod baseline;
+mod children;
 mod cli;
 mod hooks;
 mod judge;

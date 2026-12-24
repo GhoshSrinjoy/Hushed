@@ -17,10 +17,14 @@ pub enum Hook {
     GatherDone,
     /// asyncio logs an error that nobody else took care of ("Task exception was never retrieved").
     Complaint,
+    /// `multiprocessing` starts a worker process.
+    Worker,
+    /// `subprocess` starts a program.
+    Subprocess,
 }
 
 /// Functions known by module and name.
-const KNOWN: [(&str, &str, Hook); 5] = [
+const KNOWN: [(&str, &str, Hook); 7] = [
     ("traceback", "TracebackException.__init__", Hook::Traceback),
     ("rich.traceback", "Traceback.extract", Hook::Report),
     ("asyncio.tasks", "_GatheringFuture.__init__", Hook::Gather),
@@ -30,6 +34,8 @@ const KNOWN: [(&str, &str, Hook); 5] = [
         "BaseEventLoop.default_exception_handler",
         Hook::Complaint,
     ),
+    ("multiprocessing.process", "BaseProcess.start", Hook::Worker),
+    ("subprocess", "Popen._execute_child", Hook::Subprocess),
 ];
 /// Library functions that do this whatever library they are in.
 const REPORTERS: [&str; 3] = ["capture_exception", "format_exception", "print_exception"];

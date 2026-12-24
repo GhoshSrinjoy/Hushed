@@ -33,6 +33,14 @@ pub struct Swallowed {
     pub reason: String,
 }
 
+/// Processes that the program started and this run did not watch.
+#[derive(Debug, Serialize)]
+pub struct Unwatched {
+    pub what: String,
+    pub count: u64,
+    pub started: Location,
+}
+
 #[derive(Debug, Serialize)]
 pub struct FunctionStats {
     pub function: String,
@@ -52,6 +60,7 @@ pub struct RunResult {
     pub error: Option<String>,
     pub error_at: Option<Location>,
     pub swallowed: Vec<Swallowed>,
+    pub not_watched: Vec<Unwatched>,
     pub functions: Vec<FunctionStats>,
     pub never_ran: Vec<Location>,
     pub files: Vec<String>,
@@ -76,6 +85,7 @@ impl RunResult {
             error: None,
             error_at: None,
             swallowed: Vec::new(),
+            not_watched: Vec::new(),
             functions: Vec::new(),
             never_ran: Vec::new(),
             files: Vec::new(),
@@ -120,6 +130,18 @@ impl<'r> Judge<'r> {
                 s.caught.line,
             )
         });
+        result.not_watched = records
+            .unwatched
+            .iter()
+            .map(|u| Unwatched {
+                what: u.what.clone(),
+                count: u.count,
+                started: self.location(&u.started),
+            })
+            .collect();
+        result
+            .not_watched
+            .sort_by_cached_key(|u| (u.started.file.clone(), u.started.line, u.what.clone()));
         // sorted as shown: one folder can appear under its link and its real path
         let shown: BTreeSet<String> = records.files.iter().map(|f| self.roots.display(f)).collect();
         result.files = shown.into_iter().collect();

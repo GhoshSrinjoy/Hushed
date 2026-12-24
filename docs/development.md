@@ -45,6 +45,7 @@ Run both after changing the report or the examples. Times change from run to run
 | `src/tracer.rs` | runs the script under `sys.monitoring` and builds the report data |
 | `src/monitor.rs` | the hooks that run on every call, return and exception |
 | `src/hooks.rs` | library functions that say what became of an error |
+| `src/children.rs` | which subprocesses run the user's Python code |
 | `src/records.rs` | what a run recorded, as plain data |
 | `src/judge.rs` | the rules: which of the recorded errors were swallowed, and why |
 | `src/baseline.rs` | the file of accepted errors |

@@ -2,7 +2,7 @@
 //! writing to a terminal. Text goes through Python's own sys.stdout/sys.stderr, so it stays in
 //! order with the script's output.
 
-use crate::judge::{RunResult, Swallowed};
+use crate::judge::{RunResult, Swallowed, Unwatched};
 use crate::source::{verdict_text, FileReport, Function};
 use indexmap::IndexMap;
 use pyo3::prelude::*;
@@ -179,7 +179,7 @@ pub fn print_run(py: Python<'_>, result: &RunResult, show_all: bool, top: usize,
     if hidden.is_empty() {
         let tick = out.sym("✓", "+");
         let new = if accepted.is_empty() { "" } else { "new " };
-        out.line(vec![if in_results.is_empty() {
+        out.line(vec![if in_results.is_empty() && result.not_watched.is_empty() {
             seg(format!("{tick} no {new}swallowed errors"), "bold green")
         } else {
             seg(format!("no {new}swallowed errors found, but"), "bold")
@@ -200,6 +200,20 @@ pub fn print_run(py: Python<'_>, result: &RunResult, show_all: bool, top: usize,
         for s in &in_results {
             swallowed(&mut out, s);
         }
+    }
+    for u in &result.not_watched {
+        let started = format!(
+            "; started by {} ({}:{})",
+            u.started.function, u.started.file, u.started.line
+        );
+        out.line(vec![
+            seg(format!("! {}", not_watched(u)), "bold yellow"),
+            plain(started),
+        ]);
+    }
+    if result.not_watched.iter().any(|u| u.what.starts_with("python")) {
+        let hint = "  a script reports its own errors with `import hushed` as its first line";
+        out.line(vec![seg(hint, "dim")]);
     }
     let groups = [
         (&accepted, "Accepted", "accepted by a comment or the baseline"),
@@ -290,6 +304,15 @@ fn how_many(errors: &[&Swallowed], what: &str) -> String {
         (n, t) if t == n as u64 => base,
         (1, t) => format!("{base} {t} times"),
         (_, t) => format!("{base}, {t} times in all"),
+    }
+}
+
+fn not_watched(u: &Unwatched) -> String {
+    match (u.what.as_str(), u.count) {
+        (command, 1) if command.starts_with("python") => format!("`{command}` was not watched"),
+        (command, n) if command.starts_with("python") => format!("`{command}` ran {n} times and was not watched"),
+        (process, 1) => format!("1 {process} was not watched"),
+        (process, n) => format!("{n} {process}es were not watched"),
     }
 }
 

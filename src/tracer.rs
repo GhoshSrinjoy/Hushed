@@ -10,6 +10,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use pyo3::PyTypeInfo;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 const HOOKS: [(&str, &str); 4] = [
@@ -38,6 +39,7 @@ pub struct Options {
 
 /// `sys.monitoring` switched on for one `Monitor`, until `stop`.
 pub struct Watch {
+    pid: u32,
     tool: u8,
     events: Vec<i64>,
     pub timing: bool,
@@ -77,6 +79,7 @@ impl Watch {
         }
         mon.call_method1("use_tool_id", (tool, "hushed"))?;
         let watch = Watch {
+            pid: std::process::id(),
             tool,
             events: hooks.iter().map(|(id, _)| *id).collect(),
             timing,
@@ -86,6 +89,15 @@ impl Watch {
             .iter()
             .try_for_each(|(id, hook)| mon.call_method1("register_callback", (tool, *id, hook)).map(drop))
             .and_then(|_| mon.call_method1("set_events", (tool, watch.events.iter().sum::<i64>())));
+        let started = started.and_then(|_| {
+            let os = py.import("os")?;
+            if os.hasattr("register_at_fork")? {
+                let kwargs = PyDict::new(py);
+                kwargs.set_item("before", watch.monitor.getattr(py, "before_fork")?)?;
+                os.call_method("register_at_fork", (), Some(&kwargs))?;
+            }
+            Ok(())
+        });
         if let Err(e) = started {
             watch.stop(py);
             return Err(e);
@@ -93,7 +105,13 @@ impl Watch {
         Ok(watch)
     }
 
+    /// Is this a child that the program forked? The parent reports.
+    pub fn in_fork(&self) -> bool {
+        std::process::id() != self.pid
+    }
+
     pub fn stop(&self, py: Python<'_>) {
+        self.monitor.get().watching.store(false, Ordering::Relaxed);
         let Ok(mon) = py.import("sys").and_then(|sys| sys.getattr("monitoring")) else {
             return;
         };
@@ -154,7 +172,8 @@ impl RunResult {
     }
 }
 
-pub fn run(py: Python<'_>, opts: &Options) -> PyResult<RunResult> {
+/// Run the program. In a child it forked, which gets here as well, there is no report.
+pub fn run(py: Python<'_>, opts: &Options) -> PyResult<(RunResult, bool)> {
     // like `python script.py` (or `python folder/`, or `python -m module`)
     let script = paths::absolute(&opts.target);
     let path0 = if opts.module {
@@ -221,8 +240,11 @@ pub fn run(py: Python<'_>, opts: &Options) -> PyResult<RunResult> {
     };
     sys.setattr("argv", saved_argv)?;
     sys_path.set_item(0, saved_path0)?;
-    watch.fill(py, &mut result, &opts.rules, entry.as_deref(), opts.all)?;
-    Ok(result)
+    let report = !watch.in_fork();
+    if report {
+        watch.fill(py, &mut result, &opts.rules, entry.as_deref(), opts.all)?;
+    }
+    Ok((result, report))
 }
 
 /// What Python does between the end of the script and the end of the process: wait for its threads

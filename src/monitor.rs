@@ -5,9 +5,10 @@
 //! (`str(exc)`) is only ever called without holding the state lock, because running Python
 //! code may switch threads.
 
+use crate::children;
 use crate::hooks::{self, Hook};
 use crate::paths::Roots;
-use crate::records::{Caught, Place, Ran, Records, Stop};
+use crate::records::{Caught, Place, Ran, Records, Stop, Unwatched};
 use pyo3::exceptions::{PyBaseException, PyBaseExceptionGroup, PySystemExit};
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -15,7 +16,7 @@ use pyo3::types::PyTuple;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -129,6 +130,7 @@ struct State {
     pending: FxHashMap<usize, Pending>,
     settled: FxHashMap<SwallowKey, Tally>,
     gathers: FxHashMap<usize, At>, // address of the future `gather()` returned -> where it was called
+    unwatched: FxHashMap<(String, At), u64>, // processes: what and where started -> how many
     seq: u64,
     exit: Option<(usize, Py<PyAny>)>, // a SystemExit on its way out: its address and its code
 }
@@ -278,6 +280,7 @@ pub fn message(exc: &Bound<'_, PyAny>) -> String {
 pub struct Monitor {
     roots: Roots,
     timing: bool,
+    pub watching: AtomicBool,
     disable: Py<PyAny>,
     control_flow: Py<PyAny>,
     state: Mutex<State>,
@@ -288,6 +291,7 @@ impl Monitor {
         Monitor {
             roots,
             timing,
+            watching: AtomicBool::new(true),
             disable,
             control_flow,
             state: Mutex::new(State::default()),
@@ -439,7 +443,8 @@ impl Monitor {
 
     /// A function from `hooks` has started. Reading its arguments must never disturb the program.
     fn hooked(&self, py: Python<'_>, hook: Hook) {
-        if hook == Hook::Gather || !self.state().pending.is_empty() {
+        let always = matches!(hook, Hook::Gather | Hook::Worker | Hook::Subprocess);
+        if always || !self.state().pending.is_empty() {
             let _ = self.notice(py, hook);
         }
     }
@@ -498,7 +503,20 @@ impl Monitor {
                     }
                 }
             }
+            Hook::Worker => self.unwatched("worker process".into(), &frame)?,
+            Hook::Subprocess => {
+                if let Some(command) = children::unwatched_python(&args, &self.roots)? {
+                    self.unwatched(command, &frame)?;
+                }
+            }
         }
+        Ok(())
+    }
+
+    /// A process was started from this frame, and nobody watches it.
+    fn unwatched(&self, what: String, frame: &Bound<'_, PyAny>) -> PyResult<()> {
+        let at = self.user_frame(frame)?;
+        *self.state().unwatched.entry((what, at)).or_insert(0) += 1;
         Ok(())
     }
 
@@ -538,7 +556,7 @@ impl Monitor {
 
     /// Settle every exception still being followed and return what was recorded, as plain data.
     pub fn take(&self, py: Python<'_>) -> PyResult<Records> {
-        let (codes, calls, settled) = {
+        let (codes, calls, settled, unwatched) = {
             let mut st = self.state();
             let keys: Vec<usize> = st.pending.keys().copied().collect();
             for key in keys {
@@ -567,12 +585,21 @@ impl Monitor {
                     tally: tally.clone(),
                 })
                 .collect();
-            (codes, calls, settled)
+            let unwatched: Vec<(String, Py<PyAny>, u32, u64)> = st
+                .unwatched
+                .iter()
+                .map(|((what, at), count)| (what.clone(), st.object(py, at.0), at.1, *count))
+                .collect();
+            (codes, calls, settled, unwatched)
         };
         let mut lines = Lines::default();
         let mut records = Records::default();
         for code in &codes {
             records.files.insert(info(code.bind(py))?.0);
+        }
+        for (what, code, offset, count) in unwatched {
+            let started = lines.place(code.bind(py), offset)?;
+            records.unwatched.push(Unwatched { what, count, started });
         }
         for (code, calls, seconds) in &calls {
             let code = code.bind(py);
@@ -616,6 +643,21 @@ impl Monitor {
 
 #[pymethods]
 impl Monitor {
+    /// `os.fork()` is about to run: the child is a process nobody watches. `multiprocessing` forks
+    /// too, but `BaseProcess.start` has counted that one.
+    fn before_fork(&self, py: Python<'_>) {
+        if !self.watching.load(Ordering::Relaxed) {
+            return;
+        }
+        let _ = py.import("sys").and_then(|sys| {
+            let frame = sys.call_method1("_getframe", (0,))?;
+            if self.is_mine(&frame.getattr("f_code")?) {
+                self.unwatched("forked process".into(), &frame)?;
+            }
+            Ok(())
+        });
+    }
+
     fn on_start(&self, py: Python<'_>, code: &Bound<'_, PyAny>, _offset: &Bound<'_, PyAny>) -> Py<PyAny> {
         match self.kind_once(code) {
             Kind::Mine if self.timing => {

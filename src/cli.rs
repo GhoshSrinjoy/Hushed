@@ -143,7 +143,10 @@ fn run(py: Python<'_>, args: RunArgs) -> PyResult<i32> {
         all: args.all,
         rules,
     };
-    let result = tracer::run(py, &options)?;
+    let (result, report) = tracer::run(py, &options)?;
+    if !report {
+        return Ok(result.exit_code);
+    }
     let _ = py.import("sys")?.getattr("stdout")?.call_method0("flush"); // the script's output first
     report::print_run(py, &result, args.all, args.top, "--all")?;
     if let Err(e) = write_files(py, &result, json.as_deref(), new_baseline.as_deref()) {
