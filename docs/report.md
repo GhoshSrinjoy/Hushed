@@ -37,7 +37,8 @@ them, so it lists them without counting them as swallowed.
 
 **Not watched.** Processes the program started that hushed did not see into: `multiprocessing` and
 `ProcessPoolExecutor` workers, forked children, and Python programs of yours started with `subprocess`.
-Errors swallowed there are not in the report, so it doesn't end in a "✓ no swallowed errors".
+Errors swallowed there are not in the report, so it doesn't end in a "✓ no swallowed errors". The same
+goes for a run in which none of the code that ran was in a [watched folder](commands.md#which-code-is-watched).
 
 **Caught on purpose.** Errors that were expected or handled visibly (caught by a handler for a
 specific type, logged with a traceback, or suppressed), counted on one line. Use `--all` to list

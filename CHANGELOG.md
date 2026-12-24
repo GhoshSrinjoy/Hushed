@@ -21,7 +21,9 @@ First release as `hushed`.
 - Errors in asyncio tasks: one that ended a task nobody awaited counts as swallowed, and one that
   `gather(return_exceptions=True)` returned is listed when nothing raised or logged it.
 - The report names the worker processes, forked children and Python subprocesses it did not see into,
-  instead of ending in "no swallowed errors".
+  instead of ending in "no swallowed errors". When it does end that way, it says how many files it
+  watched.
+- `--include` watches any folder, also one in `site-packages`.
 - Accept errors you know about: `# hushed: ignore` on an `except` line (or `# hushed: ignore[OSError]`
   for some types only), or a baseline of everything swallowed today (`--write-baseline`, `--baseline`),
   so that only new errors count.

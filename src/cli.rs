@@ -62,7 +62,7 @@ struct RunArgs {
     /// List the errors swallowed in this run in FILE, for --baseline
     #[arg(long, value_name = "FILE", conflicts_with = "baseline")]
     write_baseline: Option<String>,
-    /// Also watch code under DIR (default: the script's folder)
+    /// Also watch the code in DIR (default: the script's folder)
     #[arg(long, value_name = "DIR")]
     include: Vec<String>,
     /// Also write the report as JSON to FILE
@@ -123,6 +123,9 @@ fn run(py: Python<'_>, args: RunArgs) -> PyResult<i32> {
     } else {
         return complain(py, &format!("can't open file '{target}': no such file"));
     };
+    if let Err(e) = paths::check(&args.include) {
+        return complain(py, &e);
+    }
     roots.extend(args.include);
     let rules = match args.baseline.as_deref().map(Baseline::read).transpose() {
         Ok(baseline) => Rules {
@@ -148,7 +151,7 @@ fn run(py: Python<'_>, args: RunArgs) -> PyResult<i32> {
         return Ok(result.exit_code);
     }
     let _ = py.import("sys")?.getattr("stdout")?.call_method0("flush"); // the script's output first
-    report::print_run(py, &result, args.all, args.top, "--all")?;
+    report::print_run(py, &result, args.all, args.top, &report::OPTIONS)?;
     if let Err(e) = write_files(py, &result, json.as_deref(), new_baseline.as_deref()) {
         return complain(py, &e);
     }

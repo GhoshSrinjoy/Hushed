@@ -54,7 +54,7 @@ impl Session {
         self.watch
             .fill(py, &mut result, &self.rules, self.entry.as_deref(), self.show_all)?;
         let _ = py.import("sys")?.getattr("stdout")?.call_method0("flush"); // the program's output first
-        report::print_run(py, &result, self.show_all, self.top, "HUSHED_ALL=1")?;
+        report::print_run(py, &result, self.show_all, self.top, &report::VARIABLES)?;
         if let Err(e) = cli::write_files(py, &result, self.json.as_deref(), self.new_baseline.as_deref()) {
             cli::complain(py, &e)?;
         }
@@ -95,7 +95,12 @@ fn start(py: Python<'_>) -> PyResult<()> {
     let (entry, folder) = main_module(py)?;
     let mut roots = vec![folder];
     if let Some(dirs) = setting("HUSHED_INCLUDE") {
-        roots.extend(std::env::split_paths(&dirs).map(|d| d.to_string_lossy().into_owned()));
+        let dirs = std::env::split_paths(&dirs).map(|d| d.to_string_lossy().into_owned());
+        let dirs: Vec<String> = dirs.filter(|d| !d.is_empty()).collect();
+        if let Err(e) = paths::check(&dirs) {
+            cli::complain(py, &e)?;
+        }
+        roots.extend(dirs);
     }
     let new_baseline = setting("HUSHED_WRITE_BASELINE").map(|f| paths::absolute(&f));
     let mut rules = Rules {

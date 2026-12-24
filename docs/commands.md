@@ -31,7 +31,7 @@ hushed run --all job.py --verbose     # --all is for hushed, --verbose is for jo
 | `--baseline FILE` | Accept the errors listed in `FILE`, so only new ones count as swallowed ([more](report.md#accepting-errors-you-know-about)). |
 | `--write-baseline FILE` | List the errors swallowed in this run in `FILE`, to use with `--baseline`. The exit code is the script's own. |
 | `--json FILE` | Also write the full report to `FILE` as JSON ([format](report.md#json-format)). |
-| `--include DIR` | Also watch code under `DIR`. Repeat it for more folders. |
+| `--include DIR` | Also watch the code in `DIR`, wherever it is. Repeat it for more folders. |
 | `--top N` | How many functions the timing table shows (default 10). |
 
 ### Which code is watched
@@ -43,9 +43,13 @@ hushed reports on your code, not on the libraries it calls. It watches:
 - the current directory (for `hushed run -m package.module`),
 - and every folder given with `--include`.
 
-The standard library and installed packages (anything in `site-packages` or `dist-packages`) are
-never watched. An error raised inside a library still shows up if it reaches your code: hushed then
-reports the line in your code that called the library.
+The standard library and installed packages (anything in `site-packages` or `dist-packages`) aren't
+watched, unless `--include` names a folder inside them. An error raised inside a library still shows up
+if it reaches your code: hushed then reports the line in your code that called the library.
+
+When nothing was swallowed, the report says how many files it watched: `✓ no swallowed errors  (3 files
+watched)`. If that's fewer than you expect, your code is somewhere else, for example in `site-packages`
+because the program is installed. Name its folder with `--include`.
 
 ### Exit codes
 
@@ -55,7 +59,7 @@ reports the line in your code that called the library.
 | 1 | the script crashed with an uncaught exception (Python's normal traceback is printed too) |
 | 130 | the script was stopped with Ctrl+C |
 | 3 | `--fail-on-swallowed` was given, the script succeeded, and errors were swallowed |
-| 2 | hushed itself could not start: bad arguments, no such file, a baseline it can't read, or Python older than 3.12 |
+| 2 | hushed itself could not start: bad arguments, no such file or folder, a baseline it can't read, or Python older than 3.12 |
 
 ## `hushed analyze`
 

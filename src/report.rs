@@ -164,8 +164,23 @@ fn enable_ansi(_fd: i64) -> bool {
 
 // ---------------------------------------------------------------- run report
 
-/// `all_hint` is how to ask for the full list: `--all`, or `HUSHED_ALL=1` for `import hushed`.
-pub fn print_run(py: Python<'_>, result: &RunResult, show_all: bool, top: usize, all_hint: &str) -> PyResult<()> {
+/// How the options that the report mentions are spelled.
+pub struct Names {
+    all: &'static str,
+    include: &'static str,
+}
+
+pub const OPTIONS: Names = Names {
+    all: "--all",
+    include: "--include",
+};
+/// For `import hushed`.
+pub const VARIABLES: Names = Names {
+    all: "HUSHED_ALL=1",
+    include: "HUSHED_INCLUDE",
+};
+
+pub fn print_run(py: Python<'_>, result: &RunResult, show_all: bool, top: usize, names: &Names) -> PyResult<()> {
     let mut out = Out::new(py, "stderr")?;
     out.blank();
     out.rule(&format!("hushed: {}", result.target));
@@ -179,11 +194,19 @@ pub fn print_run(py: Python<'_>, result: &RunResult, show_all: bool, top: usize,
     if hidden.is_empty() {
         let tick = out.sym("✓", "+");
         let new = if accepted.is_empty() { "" } else { "new " };
-        out.line(vec![if in_results.is_empty() && result.not_watched.is_empty() {
-            seg(format!("{tick} no {new}swallowed errors"), "bold green")
+        let files = match result.files.len() {
+            1 => "1 file".to_owned(),
+            n => format!("{n} files"),
+        };
+        let sure = in_results.is_empty() && result.not_watched.is_empty() && !result.files.is_empty();
+        out.line(if sure {
+            vec![
+                seg(format!("{tick} no {new}swallowed errors"), "bold green"),
+                seg(format!("  ({files} watched)"), "dim"),
+            ]
         } else {
-            seg(format!("no {new}swallowed errors found, but"), "bold")
-        }]);
+            vec![seg(format!("no {new}swallowed errors found, but"), "bold")]
+        });
     } else {
         let headline = format!("{} {}", out.sym("✗", "x"), how_many(&hidden, "swallowed"));
         out.line(vec![
@@ -200,6 +223,12 @@ pub fn print_run(py: Python<'_>, result: &RunResult, show_all: bool, top: usize,
         for s in &in_results {
             swallowed(&mut out, s);
         }
+    }
+    if result.files.is_empty() {
+        out.line(vec![
+            seg("! none of the code that ran was watched", "bold yellow"),
+            plain(format!("; name its folder with {}", names.include)),
+        ]);
     }
     for u in &result.not_watched {
         let started = format!(
@@ -232,7 +261,7 @@ pub fn print_run(py: Python<'_>, result: &RunResult, show_all: bool, top: usize,
         }
     }
     if let Some(last) = counted.last_mut() {
-        last.push_str(&format!("; show them with {all_hint}"));
+        last.push_str(&format!("; show them with {}", names.all));
     }
     for text in counted {
         out.line(vec![seg(text, "dim")]);

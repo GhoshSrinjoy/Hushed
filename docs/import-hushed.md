@@ -258,7 +258,7 @@ $env:HUSHED_ALL = "1"; python examples/quickstart.py; Remove-Item Env:HUSHED_ALL
 | `HUSHED_STRICT=1` | Also count errors that a handler for a specific type silently ignored ([more](report.md#strict)). |
 | `HUSHED_BASELINE=FILE` | Accept the errors listed in `FILE`, so only new ones count ([more](report.md#accepting-errors-you-know-about)). |
 | `HUSHED_WRITE_BASELINE=FILE` | List the errors swallowed in this run in `FILE`, to use with `HUSHED_BASELINE`. |
-| `HUSHED_INCLUDE=DIR` | Also watch code under `DIR`. Separate several folders with `:` (`;` on Windows). |
+| `HUSHED_INCLUDE=DIR` | Also watch the code in `DIR`, wherever it is. Separate several folders with `:` (`;` on Windows). |
 | `HUSHED_TOP=N` | How many functions the timing table shows (default 10). |
 
 ### See everything: `HUSHED_ALL=1`
@@ -367,8 +367,9 @@ check like this after the program, or use `hushed run --fail-on-swallowed` ([Usi
 - Put it first, in the file you run: for `python app.py`, at the top of `app.py`. Code that ran
   before the import isn't watched.
 - It watches the folder of that file (for `python -m package`, the current directory), every module
-  in it, in every thread. The standard library and installed packages are never watched, but an
-  error raised inside them still shows up when your code swallows it.
+  in it, in every thread. The standard library and installed packages aren't watched (unless you name
+  a folder with `HUSHED_INCLUDE`), but an error raised inside them still shows up when your code
+  swallows it.
 - `hushed run app.py` gives the same report without the import. Inside `hushed run` the import does
   nothing, so the report isn't printed twice.
 - `multiprocessing` workers and forked children don't print reports of their own.

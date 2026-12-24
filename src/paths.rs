@@ -26,15 +26,24 @@ fn components(path: &str) -> Vec<String> {
         .collect()
 }
 
-fn as_prefix(dir: &str) -> String {
-    let mut p = normcase(&absolute(dir));
-    if !p.ends_with(std::path::MAIN_SEPARATOR) {
+/// A folder, or a single file, as the prefix of the paths in it.
+fn as_prefix(path: &str) -> String {
+    let mut p = normcase(&absolute(path));
+    if !p.ends_with(std::path::MAIN_SEPARATOR) && !Path::new(path).is_file() {
         p.push(std::path::MAIN_SEPARATOR);
     }
     p
 }
 
-/// The folders whose code is watched (`mine`) and the ones that never are (`skip`: the standard
+/// Folders the user named have to exist: a typo would leave code unwatched without a word.
+pub fn check(folders: &[String]) -> Result<(), String> {
+    match folders.iter().find(|f| !Path::new(f).exists()) {
+        Some(folder) => Err(format!("can't watch '{folder}': no such folder")),
+        None => Ok(()),
+    }
+}
+
+/// The folders whose code is watched (`mine`) and the ones that are not (`skip`: the standard
 /// library, installed packages and hushed itself).
 #[derive(Clone)]
 pub struct Roots {
@@ -66,12 +75,18 @@ impl Roots {
         }
     }
 
+    /// The innermost folder decides: a virtual environment can be inside a watched folder, and a
+    /// folder that is watched because the user named it can be inside `site-packages`.
     pub fn is_mine(&self, filename: &str) -> bool {
         let path = normcase(filename);
-        self.mine.iter().any(|r| path.starts_with(r.as_str()))
-            && !self.skip.iter().any(|s| path.starts_with(s.as_str()))
-            && !path.contains("site-packages")
-            && !path.contains("dist-packages")
+        self.mine.iter().any(|root| {
+            path.strip_prefix(root.as_str())
+                .is_some_and(|rest| !rest.contains("site-packages") && !rest.contains("dist-packages"))
+                && !self
+                    .skip
+                    .iter()
+                    .any(|s| s.len() > root.len() && path.starts_with(s.as_str()))
+        })
     }
 
     /// The path relative to the first watched or library folder that holds it, else the file name.
