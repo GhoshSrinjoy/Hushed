@@ -115,11 +115,7 @@ fn run(py: Python<'_>, args: RunArgs) -> PyResult<i32> {
     } else if path.is_dir() {
         vec![paths::absolute(&target)]
     } else if path.is_file() {
-        let script = paths::absolute(&target);
-        vec![Path::new(&script)
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or(script)]
+        paths::folders(&paths::absolute(&target))
     } else {
         return complain(py, &format!("can't open file '{target}': no such file"));
     };

@@ -6,7 +6,7 @@ use crate::paths::{self, Roots};
 use crate::records::Records;
 use pyo3::exceptions::{PyKeyboardInterrupt, PyRuntimeError, PySystemExit};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -49,7 +49,7 @@ pub struct Watch {
 impl Watch {
     /// Start watching the code under `roots`, except the standard library and installed packages.
     pub fn start(py: Python<'_>, roots: &[String], timing: bool) -> PyResult<Watch> {
-        Watch::begin(py, Roots::new(roots, &skip_dirs(py)?), timing)
+        Watch::begin(py, Roots::new(roots, &skip_dirs(py)), timing)
     }
 
     pub fn begin(py: Python<'_>, roots: Roots, timing: bool) -> PyResult<Watch> {
@@ -185,33 +185,30 @@ pub fn run(py: Python<'_>, opts: &Options) -> PyResult<(RunResult, bool)> {
     } else if Path::new(&script).is_dir() {
         script.clone()
     } else {
-        Path::new(&script)
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default()
+        paths::import_folder(&script).unwrap_or_default()
     };
     let sys = py.import("sys")?;
-    let runpy = py.import("runpy")?;
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("run_name", "__main__")?;
-    if opts.module {
-        kwargs.set_item("alter_sys", true)?;
-    }
-
+    let safe: bool = sys.getattr("flags")?.getattr("safe_path")?.extract()?; // `python -P` adds no folder
     let watch = Watch::start(py, &opts.roots, opts.timing)?;
     RUNNING.store(true, Ordering::Relaxed);
     let (sys_path, saved_argv) = (sys.getattr("path")?, sys.getattr("argv")?);
     let saved_path0 = sys_path.get_item(0)?;
+    let modules = sys.getattr("modules")?;
+    let own_main = modules.get_item("__main__")?;
     sys.setattr(
         "argv",
         PyList::new(py, std::iter::once(&opts.target).chain(&opts.args))?,
     )?;
-    sys_path.set_item(0, path0)?;
+    if !safe {
+        sys_path.set_item(0, path0)?;
+    }
     let clock = Instant::now();
-    let outcome = if opts.module {
-        runpy.call_method("run_module", (&opts.target,), Some(&kwargs))
+    let extension = Path::new(&script).extension().unwrap_or_default();
+    let is_source = !opts.module && (extension == "py" || extension == "pyw") && Path::new(&script).is_file();
+    let outcome = if is_source {
+        run_file(py, &script)
     } else {
-        runpy.call_method("run_path", (&script,), Some(&kwargs))
+        run_other(py, if opts.module { &opts.target } else { &script }, opts.module)
     };
 
     let mut result = RunResult::new(&opts.target, opts.timing);
@@ -235,6 +232,7 @@ pub fn run(py: Python<'_>, opts: &Options) -> PyResult<(RunResult, bool)> {
     }
     finish(py);
     result.seconds = clock.elapsed().as_secs_f64();
+    modules.set_item("__main__", own_main)?; // what the program still has goes now, while it is watched
     watch.stop(py);
     let entry = if opts.module {
         module_file(py, &opts.target) // while sys.path[0] still finds it
@@ -244,7 +242,9 @@ pub fn run(py: Python<'_>, opts: &Options) -> PyResult<(RunResult, bool)> {
         Some(script.clone())
     };
     sys.setattr("argv", saved_argv)?;
-    sys_path.set_item(0, saved_path0)?;
+    if !safe {
+        sys_path.set_item(0, saved_path0)?;
+    }
     let report = !watch.in_fork();
     if report {
         watch.fill(py, &mut result, &opts.rules, entry.as_deref(), opts.all)?;
@@ -252,6 +252,40 @@ pub fn run(py: Python<'_>, opts: &Options) -> PyResult<(RunResult, bool)> {
         watch.monitor.get().end(py);
     }
     Ok((result, report))
+}
+
+/// Run a file like `python script.py` does. It finds everything there that it would find without hushed.
+fn run_file(py: Python<'_>, script: &str) -> PyResult<()> {
+    let builtins = py.import("builtins")?;
+    let loader = py.import("_frozen_importlib_external")?.getattr("SourceFileLoader")?;
+    let main = PyModule::new(py, "__main__")?;
+    main.setattr("__builtins__", &builtins)?;
+    main.setattr("__loader__", loader.call1(("__main__", script))?)?;
+    main.setattr("__file__", script)?;
+    if py.version_info() < (3, 14) {
+        main.setattr("__annotations__", PyDict::new(py))?;
+    }
+    if py.version_info() < (3, 15) {
+        main.setattr("__cached__", py.None())?;
+    }
+    py.import("sys")?.getattr("modules")?.set_item("__main__", &main)?;
+    let source = PyBytes::new(py, &std::fs::read(script)?);
+    let code = builtins.call_method1("compile", (source, script, "exec", 0, true))?;
+    builtins.call_method1("exec", (code, main.dict()))?;
+    Ok(())
+}
+
+/// Run a module like `python -m` does, or a folder, a zip file or compiled code like `python path`. That
+/// imports more modules than the program itself may need.
+fn run_other(py: Python<'_>, target: &str, is_module: bool) -> PyResult<()> {
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("run_name", "__main__")?;
+    if is_module {
+        kwargs.set_item("alter_sys", true)?;
+    }
+    let function = if is_module { "run_module" } else { "run_path" };
+    py.import("runpy")?.call_method(function, (target,), Some(&kwargs))?;
+    Ok(())
 }
 
 /// What Python does between the end of the script and the end of the process: wait for its threads
@@ -283,33 +317,23 @@ fn module_file(py: Python<'_>, name: &str) -> Option<String> {
     spec.getattr("origin").ok()?.extract().ok()
 }
 
-/// The standard library, installed packages and hushed itself: never watched.
-fn skip_dirs(py: Python<'_>) -> PyResult<Vec<String>> {
-    let paths = py.import("sysconfig")?.call_method0("get_paths")?;
-    let mut dirs = Vec::new();
-    for key in ["stdlib", "platstdlib", "purelib", "platlib"] {
-        if let Ok(dir) = paths.get_item(key) {
-            dirs.push(dir.extract()?);
-        }
-    }
-    dirs.extend(package_dir(py));
-    Ok(dirs)
+/// The standard library and hushed itself: never watched. Nor are installed packages, but `Roots` knows
+/// those by the names of their folders.
+fn skip_dirs(py: Python<'_>) -> Vec<String> {
+    ["os", "hushed"].iter().filter_map(|name| folder_of(py, name)).collect()
 }
 
-fn package_dir(py: Python<'_>) -> Option<String> {
-    let file: String = py.import("hushed").ok()?.getattr("__file__").ok()?.extract().ok()?;
-    Path::new(&file).parent().map(|p| p.to_string_lossy().into_owned())
+fn folder_of(py: Python<'_>, module: &str) -> Option<String> {
+    let file: String = py.import(module).ok()?.getattr("__file__").ok()?.extract().ok()?;
+    paths::folder(&file)
 }
 
 /// The exception's traceback without the frames of runpy and hushed at the top.
 fn user_traceback<'py>(py: Python<'py>, exc: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    let runpy_file = py
-        .import("runpy")?
-        .getattr("__file__")
-        .ok()
-        .and_then(|f| f.extract::<String>().ok());
+    let runpy = py.import("sys")?.getattr("modules")?.get_item("runpy").ok(); // if it was needed
+    let runpy_file = runpy.and_then(|runpy| runpy.getattr("__file__").ok()?.extract::<String>().ok());
     let runpy_file = runpy_file.map(|f| paths::normcase(&f));
-    let package = package_dir(py).map(|d| paths::normcase(&d));
+    let package = folder_of(py, "hushed").map(|d| paths::normcase(&d));
     let mut tb = exc.getattr("__traceback__")?;
     while !tb.is_none() {
         let file = paths::normcase(

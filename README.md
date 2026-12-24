@@ -153,8 +153,9 @@ An error that you know about and accept can have a `# hushed: ignore` comment.
   runs for weeks.
 - Threads, asyncio tasks, `multiprocessing` workers and forked children are watched too. Python scripts
   started with `subprocess` aren't, but the report names them.
-- Timing every function adds about 0.1 µs to each call. With `--exceptions-only`, and under pytest, only
-  errors are watched, which costs nothing you could measure.
+- It's light: a 1 MB download without dependencies that makes a program start 3 ms later. Timing every
+  function adds about 0.1 µs to each call. With `--exceptions-only`, and under pytest, only errors are
+  watched, for less than 1 µs each.
 
 ## Documentation
 

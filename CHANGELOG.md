@@ -41,5 +41,6 @@ First release as `hushed`.
 - `--json` writes either report as JSON; `--fail-on-swallowed` turns swallowed errors into a
   failing exit code for CI.
 - Written in Rust (PyO3, stable ABI), so one wheel per platform covers Python 3.12 and later.
-  No runtime dependencies.
+  No runtime dependencies. A program starts about 3 ms later; a call takes about 0.1 µs longer, an error
+  less than 1 µs.
 - Replaces the earlier `analyzer.py` and `rich_logger.py` tools.

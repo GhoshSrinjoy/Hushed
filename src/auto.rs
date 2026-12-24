@@ -13,7 +13,6 @@ use crate::paths;
 use crate::report;
 use crate::tracer::Watch;
 use pyo3::prelude::*;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -97,8 +96,7 @@ pub fn cancel(py: Python<'_>) {
 }
 
 fn start(py: Python<'_>) -> PyResult<()> {
-    let (entry, folder) = main_module(py)?;
-    let mut roots = vec![folder];
+    let (entry, mut roots) = main_module(py)?;
     if let Some(dirs) = setting("HUSHED_INCLUDE") {
         let dirs = std::env::split_paths(&dirs).map(|d| d.to_string_lossy().into_owned());
         let dirs: Vec<String> = dirs.filter(|d| !d.is_empty()).collect();
@@ -198,10 +196,10 @@ fn in_child(py: Python<'_>) -> PyResult<bool> {
         .is_ok_and(|v| v.is_truthy().unwrap_or(false)))
 }
 
-/// The program's own file, and the folder whose code is watched, chosen the way `hushed run` chooses
-/// it: the script's folder (or the folder given to `python folder/`), else the current directory
+/// The program's own file, and the folders whose code is watched, chosen the way `hushed run` chooses
+/// them: the script's folder (or the folder given to `python folder/`), else the current directory
 /// (`python -m`, `-c`, a REPL).
-fn main_module(py: Python<'_>) -> PyResult<(Option<String>, String)> {
+fn main_module(py: Python<'_>) -> PyResult<(Option<String>, Vec<String>)> {
     let main = py.import("sys")?.getattr("modules")?.get_item("__main__").ok();
     let file = main
         .as_ref()
@@ -211,11 +209,11 @@ fn main_module(py: Python<'_>) -> PyResult<(Option<String>, String)> {
         .and_then(|m| m.getattr("__spec__").ok())
         .filter(|spec| !spec.is_none())
         .and_then(|spec| spec.getattr("name").ok()?.extract::<String>().ok());
-    let folder = match (&file, module.as_deref()) {
-        (Some(file), None | Some("__main__")) => Path::new(file).parent().map(|p| p.to_string_lossy().into_owned()),
-        _ => None,
+    let folders = match (&file, module.as_deref()) {
+        (Some(file), None | Some("__main__")) => paths::folders(file),
+        _ => vec![paths::absolute(".")],
     };
-    Ok((file, folder.unwrap_or_else(|| paths::absolute("."))))
+    Ok((file, folders))
 }
 
 /// What the report calls the program: the script as it was given to Python.

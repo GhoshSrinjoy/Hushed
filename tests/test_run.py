@@ -106,6 +106,62 @@ class RunTests(unittest.TestCase):
         self.assertEqual(report["status"], "exit")
         self.assertEqual(json.loads(out), {"args": ["a", "--flag"], "pickled": True, "frame_freed": True})
 
+    def test_script_sees_what_plain_python_shows(self):
+        source = """\
+            import atexit, inspect, pickle, sys, threading
+
+            class Local:
+                pass
+
+            def pickles(when):
+                print(when, len(pickle.dumps(Local())))
+
+            def late():
+                threading.main_thread().join()
+                pickles("after the main thread")
+
+            names = {name: str(value) for name, value in globals().items() if name.startswith("__")}
+            names["__loader__"] = type(__loader__).__name__  # as text it contains an address
+            print(sorted(names.items()), sys.argv, sys.path)
+            print(inspect.getsource(late), sys.modules["__main__"].__dict__ is globals())
+            atexit.register(pickles, "at exit")
+            threading.Thread(target=late).start()
+            """
+        with Project(script=source) as project:
+            for flags in ((), ("-P",)):  # -P: don't put the script's folder into sys.path
+                with self.subTest(flags=flags):
+                    plain = project.python(*flags, "script.py", "a", "--flag")
+                    watched = project.python(*flags, "-m", "hushed", "run", "script.py", "a", "--flag")
+                    self.assertIn("at exit", plain.stdout)
+                    self.assertEqual(watched.stdout, plain.stdout, watched.stderr)
+
+    def test_loads_nothing_but_itself(self):
+        # so a program starts as fast, and still notices when it forgot to import something
+        script = "import sys\nprint(*(n for n, m in sys.modules.items() if getattr(m, '__file__', None)))\n"
+        command = "import sys\nfrom hushed.__main__ import main\n\nsys.exit(main())\n"  # what pip installs
+        with Project(script=script, command=command, imports="import hushed\n" + script) as project:
+            plain = project.python("script.py").stdout.split()
+            run = project.python("command.py", "run", "script.py").stdout.split()
+            imported = project.python("imports.py").stdout.split()
+        self.assertEqual(set(run) - set(plain), {"hushed", "hushed.__main__", "hushed._native"})
+        self.assertEqual(set(imported) - set(plain), {"hushed", "hushed._native"})
+
+    @unittest.skipIf(os.name == "nt", "Python follows links to scripts on Unix only")
+    def test_script_behind_a_link(self):
+        helper = """\
+            def work():
+                try:
+                    int("x")
+                except Exception:
+                    pass
+            """
+        with Project(tool="import helper\n\nhelper.work()\n", helper=helper) as project:
+            os.mkdir(os.path.join(project.path, "bin"))
+            os.symlink("../tool.py", os.path.join(project.path, "bin", "tool"))
+            proc = project.run("bin/tool")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(hidden(project.report()), {("work", "ValueError"): 1})
+
     def test_tells_except_finally_and_with_apart(self):
         source = """\
             import contextlib, threading

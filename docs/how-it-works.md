@@ -4,9 +4,9 @@
 
 hushed uses `sys.monitoring` (PEP 669), the interpreter's monitoring hooks, added in Python 3.12.
 That's why it needs 3.12 or newer. It doesn't use decorators, doesn't rewrite your files and
-doesn't create copies of them. The script runs through `runpy` exactly as `python script.py` would
-run it, so `__future__` imports, pickling, `if __name__ == "__main__":` and `sys.argv` all behave
-as usual.
+doesn't create copies of them. The script finds everything the way `python script.py` sets it up, so
+`__future__` imports, pickling, `if __name__ == "__main__":` and `sys.argv` all behave as usual. hushed
+loads no other modules, because that could hide an import that the program forgot.
 
 It listens to these events:
 
@@ -90,12 +90,18 @@ Worst case: a recursive `fib(25)` makes 242,785 tiny calls (Python 3.13, Windows
 | Run | Time | Extra per call |
 | --- | --- | --- |
 | plain `python` | 0.006 s | – |
-| `hushed run` | 0.033 s | 0.11 µs |
+| `hushed run` | 0.029 s | 0.09 µs |
 | `python -m cProfile` (written in C) | 0.035 s | 0.12 µs |
 | `hushed run --exceptions-only` | 0.006 s | none measurable |
 
 Real functions do real work (I/O, network calls, parsing), so in practice the overhead is a
-rounding error. `--exceptions-only` costs nothing measurable, because exceptions are rare events.
+rounding error.
+
+An error that a function raises and catches costs 0.25 µs on top of the 0.4 µs that Python needs for
+it. One that passes through six functions first costs 0.75 µs on top of 0.5 µs.
+
+`hushed run` takes 3 ms longer to start than plain `python`, which takes 22 ms here. `import hushed`
+takes 2 ms.
 
 ## Limitations
 

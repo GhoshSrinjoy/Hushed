@@ -19,6 +19,28 @@ pub fn absolute(path: &str) -> String {
         .unwrap_or_else(|_| path.to_owned())
 }
 
+/// `path` with all links followed. On Windows Python doesn't follow them, so there it's `None`.
+fn real(path: &str) -> Option<String> {
+    let real = cfg!(unix).then(|| std::fs::canonicalize(path).ok())??;
+    Some(real.to_string_lossy().into_owned())
+}
+
+/// The folder that holds a file.
+pub fn folder(file: &str) -> Option<String> {
+    Path::new(file).parent().map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Where `python script.py` first looks for what the script imports: next to the script, or next to
+/// the file it links to.
+pub fn import_folder(script: &str) -> Option<String> {
+    folder(real(script).as_deref().unwrap_or(script))
+}
+
+/// The folders whose code is watched when a script runs: its own, and the one it imports from.
+pub fn folders(script: &str) -> Vec<String> {
+    folder(script).into_iter().chain(import_folder(script)).collect()
+}
+
 fn components(path: &str) -> Vec<String> {
     Path::new(path)
         .components()
@@ -49,23 +71,23 @@ pub fn check(folders: &[String]) -> Result<(), String> {
 pub const BY_VALUE: &str = "<dynamic-code>";
 
 /// The folders whose code is watched (`mine`) and the ones that are not (`skip`: the standard
-/// library, installed packages and hushed itself).
+/// library and hushed itself). Installed packages aren't either: they are in a folder with a known name.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Roots {
     mine: Vec<String>,
     skip: Vec<String>,
 }
 
-/// A folder as a path prefix, under its own name and, if it differs, its real one. On Unix Python
+/// Folders as path prefixes, each under its own name and, if it differs, its real one. On Unix Python
 /// resolves symlinks in the script's folder for `sys.path[0]`, so the modules a script imports can
 /// carry a path the script itself doesn't (`/var/...` and `/private/var/...` on macOS).
-fn as_prefixes(dir: &str) -> Vec<String> {
-    let mut prefixes = vec![as_prefix(dir)];
-    if cfg!(unix) {
-        if let Ok(real) = std::fs::canonicalize(dir) {
-            let real = as_prefix(&real.to_string_lossy());
-            if !prefixes.contains(&real) {
-                prefixes.push(real);
+fn as_prefixes(folders: &[String]) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    for folder in folders {
+        for path in [Some(folder.clone()), real(folder)].into_iter().flatten() {
+            let prefix = as_prefix(&path);
+            if !prefixes.contains(&prefix) {
+                prefixes.push(prefix);
             }
         }
     }
@@ -75,8 +97,8 @@ fn as_prefixes(dir: &str) -> Vec<String> {
 impl Roots {
     pub fn new(mine: &[String], skip: &[String]) -> Self {
         Roots {
-            mine: mine.iter().flat_map(|d| as_prefixes(d)).collect(),
-            skip: skip.iter().flat_map(|d| as_prefixes(d)).collect(),
+            mine: as_prefixes(mine),
+            skip: as_prefixes(skip),
         }
     }
 
