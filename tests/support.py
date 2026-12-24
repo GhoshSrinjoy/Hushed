@@ -32,20 +32,30 @@ def python(*args, env=None, cwd=None):
 
 
 class Project:
-    """A temporary folder of Python files to run. Use it as a context manager."""
+    """A temporary folder of Python files to run, and next to it a folder for modules that are not
+    part of the program (library code). Use it as a context manager."""
 
     def __init__(self, **files):
         self.files = files
 
     def __enter__(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="hushed-project-")
-        self.path = self._tmp.name
+        self.path = os.path.join(self._tmp.name, "app")
+        self._library = os.path.join(self._tmp.name, "lib")
+        os.mkdir(self.path)
+        os.mkdir(self._library)
+        paths = [self._library, ENV.get("PYTHONPATH")]
+        self._env = {"HUSHED_JSON": "report.json", "PYTHONPATH": os.pathsep.join(filter(None, paths))}
         for name, source in self.files.items():
             self.write(name + ".py", source)
         return self
 
     def __exit__(self, *exc):
         self._tmp.cleanup()
+
+    def library(self, name, source):
+        """Write a module the project can import but that isn't its own code."""
+        self.write(os.path.join(self._library, name), source)
 
     def write(self, name, source):
         path = os.path.join(self.path, name)
@@ -62,11 +72,11 @@ class Project:
 
     def run(self, *args, env=None):
         """`hushed run ARGS...` in the folder, with a JSON report; return the finished process."""
-        return hushed("run", "--json", "report.json", *args, env=env, cwd=self.path)
+        return hushed("run", "--json", "report.json", *args, env={**self._env, **(env or {})}, cwd=self.path)
 
     def python(self, *args, env=None):
         """`python ARGS...` in the folder; `import hushed` writes a JSON report."""
-        return python(*args, env={"HUSHED_JSON": "report.json", **(env or {})}, cwd=self.path)
+        return python(*args, env={**self._env, **(env or {})}, cwd=self.path)
 
 
 def hidden(report):

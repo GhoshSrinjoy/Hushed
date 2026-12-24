@@ -7,10 +7,10 @@
 
 use crate::paths::Roots;
 use crate::records::{Caught, Place, Ran, Records};
-use pyo3::exceptions::PySystemExit;
+use pyo3::exceptions::{PyBaseExceptionGroup, PySystemExit};
 use pyo3::intern;
 use pyo3::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,8 +21,10 @@ const MAX_PENDING: usize = 10_000;
 
 /// Address of a Python object that `State` keeps alive, so the address stays unique.
 type Key = usize;
-/// (exception class, raising code, raise offset, catching code, catch offset)
-type SwallowKey = (Key, Key, u32, Key, u32);
+/// A place in a code object: the code and the offset of an instruction.
+type At = (Key, u32);
+/// (exception class, where it was raised, where it was caught, the class that was caught there)
+type SwallowKey = (Key, At, At, Key);
 
 static NEXT_THREAD: AtomicU64 = AtomicU64::new(1);
 thread_local! {
@@ -44,6 +46,7 @@ struct Settled {
     exc_type: Py<PyAny>,
     raised: (Py<PyAny>, u32),
     caught: (Py<PyAny>, u32),
+    caught_type: Py<PyAny>,
     count: u64,
     message: String,
 }
@@ -54,14 +57,35 @@ struct Frames {
     depth: FxHashMap<Key, u32>,
 }
 
+/// Where an exception that is being followed has got to.
+#[derive(Clone, Copy)]
+enum Fate {
+    Flying,                          // on its way up
+    Caught { at: At, as_type: Key }, // in a handler, as itself or as the error a library made of it
+    Carried,                         // inside another exception, which took it out of its handler
+}
+
 /// An exception being followed: its address, class and code objects, never the exception.
 struct Pending {
     exc_type: Key,
     origin: Key, // code of the innermost traceback frame: tells reused addresses apart
-    raised: (Key, u32),
-    caught: Option<(Key, u32)>,
+    raised: At,
+    mine: bool, // has it been in the user's code? Not (yet) if a library made it from one that has
+    fate: Fate,
+    behind: Vec<(usize, u64)>, // the followed exceptions that led to it: address and seq
     message: Option<String>,
     seq: u64,
+}
+
+impl Pending {
+    /// What becomes of the exceptions that led to this one: they are inside it, but one that the
+    /// user's code never saw doesn't count. Then they are where it is.
+    fn hands_on(&self) -> Fate {
+        match self.fate {
+            Fate::Caught { .. } if !self.mine => self.fate,
+            _ => Fate::Carried,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -103,20 +127,9 @@ impl State {
         key
     }
 
-    fn follow(&mut self, key: usize, exc_type: Key, origin: Key, raised: (Key, u32)) {
+    fn follow(&mut self, key: usize, new: Pending) {
         self.seq += 1;
-        let seq = self.seq;
-        self.pending.insert(
-            key,
-            Pending {
-                exc_type,
-                origin,
-                raised,
-                caught: None,
-                message: None,
-                seq,
-            },
-        );
+        self.pending.insert(key, Pending { seq: self.seq, ..new });
         if self.pending.len() > MAX_PENDING {
             let mut oldest: Vec<(u64, usize)> = self.pending.iter().map(|(k, p)| (p.seq, *k)).collect();
             oldest.sort_unstable();
@@ -128,12 +141,11 @@ impl State {
 
     fn settle(&mut self, key: usize) {
         let Some(p) = self.pending.remove(&key) else { return };
-        if let Some((code, offset)) = p.caught {
-            let message = p.message;
+        if let (Fate::Caught { at, as_type }, true) = (p.fate, p.mine) {
             let entry = self
                 .settled
-                .entry((p.exc_type, p.raised.0, p.raised.1, code, offset))
-                .or_insert_with(|| (0, message.unwrap_or_default()));
+                .entry((p.exc_type, p.raised, at, as_type))
+                .or_insert_with(|| (0, p.message.unwrap_or_default()));
             entry.0 += 1;
         }
     }
@@ -169,6 +181,37 @@ fn innermost_code<'py>(tb: &Bound<'py, PyAny>) -> Option<Bound<'py, PyAny>> {
         .ok()?
         .getattr(intern!(py, "f_code"))
         .ok()
+}
+
+/// The addresses of the exceptions that led to this one: its context, its cause, and the members
+/// of a group.
+fn led_to(exc: &Bound<'_, PyAny>) -> FxHashSet<usize> {
+    let py = exc.py();
+    let mut found: FxHashSet<usize> = [intern!(py, "__context__"), intern!(py, "__cause__")]
+        .iter()
+        .filter_map(|name| exc.getattr(*name).ok().filter(|e| !e.is_none()))
+        .map(|e| e.as_ptr() as usize)
+        .collect();
+    if exc.is_instance_of::<PyBaseExceptionGroup>() {
+        let mut groups = vec![exc.clone()];
+        while let Some(group) = groups.pop() {
+            let members = group.getattr(intern!(py, "exceptions")).and_then(|m| m.try_iter());
+            for member in members.into_iter().flatten().flatten() {
+                found.insert(member.as_ptr() as usize);
+                if member.is_instance_of::<PyBaseExceptionGroup>() {
+                    groups.push(member);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The address of the exception whose handler is running now, or 0.
+fn being_handled(py: Python<'_>) -> usize {
+    py.import(intern!(py, "sys"))
+        .and_then(|sys| sys.call_method0(intern!(py, "exception")))
+        .map_or(0, |e| e.as_ptr() as usize)
 }
 
 /// `str(exc)` on one line, at most 160 characters.
@@ -222,8 +265,8 @@ impl Monitor {
         mine
     }
 
-    fn skip(&self, py: Python<'_>, code: &Bound<'_, PyAny>, exc: &Bound<'_, PyAny>) -> bool {
-        exc.is_instance(self.control_flow.bind(py)).unwrap_or(true) || !self.is_mine(code)
+    fn is_control_flow(&self, exc: &Bound<'_, PyAny>) -> bool {
+        exc.is_instance(self.control_flow.bind(exc.py())).unwrap_or(true)
     }
 
     /// Remember the code of a SystemExit being raised; `exit_code` returns it if nothing catches it.
@@ -245,17 +288,82 @@ impl Monitor {
         self.state().exit.as_ref().map(|(_, code)| code.clone_ref(py))
     }
 
+    /// Start following an exception if it is in the user's code, or if a library made it from one
+    /// that is being followed (`raise PluginError(...) from e`).
     fn start_following(&self, code: &Bound<'_, PyAny>, offset: u32, exc: &Bound<'_, PyAny>, key: usize) {
+        if self.is_control_flow(exc) {
+            return;
+        }
+        let mine = self.is_mine(code);
+        let nothing_else = self.state().pending.is_empty();
+        let behind = if nothing_else {
+            FxHashSet::default()
+        } else {
+            led_to(exc)
+        };
+        let behind: Vec<(usize, u64)> = {
+            let st = self.state();
+            let followed = behind.iter().filter_map(|k| Some((*k, st.pending.get(k)?.seq)));
+            followed.collect()
+        };
+        if !mine && behind.is_empty() {
+            return;
+        }
         let origin = traceback(exc).as_ref().and_then(innermost_code);
         let exc_type = exc.get_type().into_any();
         let mut st = self.state();
         let raised = (st.keep(code), offset);
-        let origin = match &origin {
-            Some(c) => st.keep(c),
-            None => raised.0,
+        let new = Pending {
+            exc_type: st.keep(&exc_type),
+            origin: origin.as_ref().map_or(raised.0, |c| st.keep(c)),
+            raised,
+            mine,
+            fate: Fate::Flying,
+            behind,
+            message: None,
+            seq: 0,
         };
-        let exc_type = st.keep(&exc_type);
-        st.follow(key, exc_type, origin, raised);
+        st.follow(key, new);
+    }
+
+    /// The exception at `key` is on its way up again, now in this code.
+    fn flies(&self, code: &Bound<'_, PyAny>, offset: u32, key: usize) {
+        let mut st = self.state();
+        let Some(p) = st.pending.get_mut(&key) else { return };
+        p.fate = Fate::Flying;
+        if p.mine {
+            return;
+        }
+        drop(st);
+        if self.is_mine(code) {
+            let mut st = self.state();
+            let raised = (st.keep(code), offset);
+            if let Some(p) = st.pending.get_mut(&key) {
+                (p.mine, p.raised) = (true, raised); // out of the library, into the user's code
+            }
+        }
+    }
+
+    /// The exception at `key` has moved. The ones that led to it are not lost once it has left the
+    /// handlers that caught them, because its traceback shows them too. While such a handler is
+    /// still running they are: `except Exception: try: notify() except KeyError: pass`.
+    fn hand_on(&self, py: Python<'_>, key: usize) {
+        let mut todo: Vec<(usize, u64, Fate)> = match self.state().pending.get(&key) {
+            Some(p) if !p.behind.is_empty() => p.behind.iter().map(|&(k, s)| (k, s, p.hands_on())).collect(),
+            _ => return,
+        };
+        let handled = being_handled(py);
+        let mut st = self.state();
+        let mut done = FxHashSet::default();
+        while let Some((k, seq, fate)) = todo.pop() {
+            let Some(p) = st.pending.get_mut(&k).filter(|p| p.seq == seq) else {
+                continue;
+            };
+            if k != handled && done.insert(k) {
+                p.fate = fate;
+                todo.extend(p.behind.iter().map(|&(k, s)| (k, s, p.hands_on())));
+            }
+        }
     }
 
     /// Settle every exception still being followed and return what was recorded, as plain data.
@@ -280,10 +388,11 @@ impl Monitor {
             let settled: Vec<Settled> = st
                 .settled
                 .iter()
-                .map(|(&(t, rc, ro, cc, co), (count, msg))| Settled {
-                    exc_type: st.object(py, t),
-                    raised: (st.object(py, rc), ro),
-                    caught: (st.object(py, cc), co),
+                .map(|(&(exc_type, raised, caught, caught_type), (count, msg))| Settled {
+                    exc_type: st.object(py, exc_type),
+                    raised: (st.object(py, raised.0), raised.1),
+                    caught: (st.object(py, caught.0), caught.1),
+                    caught_type: st.object(py, caught_type),
                     count: *count,
                     message: msg.clone(),
                 })
@@ -309,10 +418,11 @@ impl Monitor {
         }
         for s in settled {
             let caught = lines.place(s.caught.0.bind(py), s.caught.1)?;
-            let exc_type = s.exc_type.bind(py);
             records.caught.push(Caught {
-                exc_type: exc_type.getattr("__name__")?.extract()?,
-                bases: exc_type
+                exc_type: s.exc_type.bind(py).getattr("__name__")?.extract()?,
+                bases: s
+                    .caught_type
+                    .bind(py)
                     .getattr("__mro__")?
                     .try_iter()?
                     .filter_map(|c| c.ok()?.getattr("__name__").ok()?.extract().ok())
@@ -403,25 +513,15 @@ impl Monitor {
         if let Some(origin) = origin {
             let same = traceback(exc)
                 .is_some_and(|tb| has_next(&tb) && innermost_code(&tb).is_some_and(|c| c.as_ptr() as Key == origin));
-            let mut st = self.state();
             if same {
-                if let Some(p) = st.pending.get_mut(&key) {
-                    p.caught = None; // same exception, propagating or raised again
-                }
+                self.flies(code, offset, key); // same exception, propagating or raised again
+                self.hand_on(py, key);
                 return py.None();
             }
-            st.settle(key); // an earlier exception that had the same address
-        }
-        if self.skip(py, code, exc) {
-            return py.None();
+            self.state().settle(key); // an earlier exception that had the same address
         }
         self.start_following(code, offset, exc, key);
-        let context = exc.getattr(intern!(py, "__context__")).ok().filter(|c| !c.is_none());
-        if let Some(ctx) = &context {
-            if let Some(p) = self.state().pending.get_mut(&(ctx.as_ptr() as usize)) {
-                p.caught = None; // chained into the new exception, so not lost
-            }
-        }
+        self.hand_on(py, key);
         py.None()
     }
 
@@ -435,21 +535,21 @@ impl Monitor {
             st.pending.contains_key(&key)
         };
         if !known {
-            if self.skip(py, code, exc) {
-                return py.None();
-            }
             self.start_following(code, offset, exc, key);
         }
         let needs_message = {
             let mut st = self.state();
-            let caught = (st.keep(code), offset);
-            match st.pending.get_mut(&key) {
-                Some(p) => {
-                    p.caught = Some(caught);
-                    p.message.is_none()
-                }
-                None => false,
+            if !st.pending.contains_key(&key) {
+                return py.None();
             }
+            let at = (st.keep(code), offset);
+            st.pending.get_mut(&key).is_some_and(|p| {
+                p.fate = Fate::Caught {
+                    at,
+                    as_type: p.exc_type,
+                };
+                p.message.is_none()
+            })
         };
         if needs_message {
             let text = message(exc);
@@ -457,20 +557,15 @@ impl Monitor {
                 p.message.get_or_insert(text);
             }
         }
+        self.hand_on(py, key);
         py.None()
     }
 
-    fn on_reraise(
-        &self,
-        py: Python<'_>,
-        _code: &Bound<'_, PyAny>,
-        _offset: &Bound<'_, PyAny>,
-        exc: &Bound<'_, PyAny>,
-    ) -> Py<PyAny> {
+    fn on_reraise(&self, py: Python<'_>, code: &Bound<'_, PyAny>, offset: u32, exc: &Bound<'_, PyAny>) -> Py<PyAny> {
         self.exiting(exc);
-        if let Some(p) = self.state().pending.get_mut(&(exc.as_ptr() as usize)) {
-            p.caught = None;
-        }
+        let key = exc.as_ptr() as usize;
+        self.flies(code, offset, key);
+        self.hand_on(py, key);
         py.None()
     }
 }

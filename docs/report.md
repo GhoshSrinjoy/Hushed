@@ -76,7 +76,8 @@ is listed as caught on purpose.
 These are never reported:
 
 - an error that is re-raised, or turned into another error (`raise NewError(...) from e`): it is
-  still visible, and the new error is followed instead;
+  still visible, and the new error is followed instead. If a library turned your error into its own
+  and dropped that one before your code saw it, your error is the one listed;
 - an error that crashes the script: that's the crash on the status line;
 - `StopIteration`, `StopAsyncIteration` and `GeneratorExit`, which are control flow.
 

@@ -29,6 +29,11 @@ program could behave differently. hushed follows each exception by its address o
 new exception at a reused address apart from the original by checking where that exception's
 traceback starts.
 
+An error raised while another one is being handled carries that one along (`__context__`,
+`__cause__`), so the first one isn't lost: it shows up in the traceback of the second. That only
+holds once the second error leaves the handler. If it is caught inside, like the `KeyError` in
+`except Exception: try: notify() except KeyError: pass`, the first error is still swallowed.
+
 ## The Rust engine
 
 Everything that runs while your script runs is Rust, compiled with PyO3 into one module that uses

@@ -15,7 +15,7 @@ pub struct Place {
 #[derive(Clone, Debug)]
 pub struct Caught {
     pub exc_type: String,
-    pub bases: Vec<String>, // the names of all classes in its MRO, its own included
+    pub bases: Vec<String>, // all classes of what was caught: this error, or what a library made of it
     pub message: String,    // of the first one
     pub count: u64,
     pub raised: Place,
