@@ -5,10 +5,12 @@
 //! uncaught exception (and left it in `sys.last_exc`); a `sys.exit()` code is remembered by the
 //! monitor. Only the main process reports: forked and `multiprocessing` children stay quiet.
 
+use crate::baseline::Baseline;
 use crate::cli;
+use crate::judge::{Rules, RunResult};
 use crate::paths;
 use crate::report;
-use crate::tracer::{RunResult, Watch};
+use crate::tracer::Watch;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::path::Path;
@@ -27,7 +29,9 @@ pub struct Session {
     started: Instant,
     show_all: bool,
     top: usize,
+    rules: Rules,
     json: Option<String>,
+    new_baseline: Option<String>,
     done: AtomicBool,
 }
 
@@ -39,22 +43,22 @@ impl Session {
             return Ok(());
         }
         self.watch.stop(py);
-        let mut result = RunResult::new(&self.target, self.started.elapsed().as_secs_f64(), self.watch.timing);
+        let mut result = RunResult::new(&self.target, self.watch.timing);
+        result.seconds = self.started.elapsed().as_secs_f64();
         let crash = py.import("sys")?.getattr("last_exc").ok().filter(|e| !e.is_none());
         if let Some(exc) = crash {
             result.crashed(&exc, &exc.getattr("__traceback__")?, self.watch.roots())?;
         } else if let Some(code) = self.watch.monitor.get().exit_code(py) {
             result.exited(code.bind(py));
         }
-        self.watch.fill(py, &mut result, self.entry.as_deref(), self.show_all)?;
+        self.watch
+            .fill(py, &mut result, &self.rules, self.entry.as_deref(), self.show_all)?;
         let _ = py.import("sys")?.getattr("stdout")?.call_method0("flush"); // the program's output first
-        report::print_run(py, &result, self.show_all, self.top, "HUSHED_ALL=1")?;
-        if let Some(file) = &self.json {
-            if let Err(e) = cli::write_json(file, &report::run_json(&result)) {
-                cli::complain(py, &e)?;
-            }
+        report::print_run(py, &result, self.show_all, self.top, &report::VARIABLES)?;
+        match cli::write_files(&result, self.json.as_deref(), self.new_baseline.as_deref()) {
+            Ok(None) => Ok(()),
+            Ok(Some(message)) | Err(message) => cli::say(py, &message),
         }
-        Ok(())
     }
 
     /// Stop watching without a report.
@@ -91,7 +95,26 @@ fn start(py: Python<'_>) -> PyResult<()> {
     let (entry, folder) = main_module(py)?;
     let mut roots = vec![folder];
     if let Some(dirs) = setting("HUSHED_INCLUDE") {
-        roots.extend(std::env::split_paths(&dirs).map(|d| d.to_string_lossy().into_owned()));
+        let dirs = std::env::split_paths(&dirs).map(|d| d.to_string_lossy().into_owned());
+        let dirs: Vec<String> = dirs.filter(|d| !d.is_empty()).collect();
+        if let Err(e) = paths::check(&dirs) {
+            cli::complain(py, &e)?;
+        }
+        roots.extend(dirs);
+    }
+    let new_baseline = setting("HUSHED_WRITE_BASELINE").map(|f| paths::absolute(&f));
+    let mut rules = Rules {
+        strict: flag("HUSHED_STRICT"),
+        baseline: None,
+    };
+    if let Some(file) = setting("HUSHED_BASELINE").filter(|_| new_baseline.is_none()) {
+        match Baseline::read(&file) {
+            Ok(baseline) => rules.baseline = Some(baseline),
+            Err(e) => drop(cli::complain(
+                py,
+                &e.replace("--write-baseline", "HUSHED_WRITE_BASELINE"),
+            )?),
+        }
     }
     let watch = Watch::start(py, &roots, !flag("HUSHED_EXCEPTIONS_ONLY"))?;
     let session = Session {
@@ -101,7 +124,9 @@ fn start(py: Python<'_>) -> PyResult<()> {
         started: Instant::now(),
         show_all: flag("HUSHED_ALL"),
         top: setting("HUSHED_TOP").and_then(|n| n.parse().ok()).unwrap_or(10),
+        rules,
         json: setting("HUSHED_JSON").map(|f| paths::absolute(&f)),
+        new_baseline,
         done: AtomicBool::new(false),
     };
     let session = Bound::new(py, session)?;

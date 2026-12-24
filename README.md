@@ -74,7 +74,7 @@ finished normally in 0.00s
 ✗ 1 error was swallowed (the run looked fine)
   FileNotFoundError: [Errno 2] No such file or directory: 'config.json'
       raised  load_config  quickstart.py:12
-      caught  load_config  quickstart.py:14  ← `except Exception` took a fallback path
+      caught  load_config  quickstart.py:14  ← `except Exception` silently ignored
   + 1 error was caught on purpose; show them with HUSHED_ALL=1
 
 Time per function  (includes the calls it makes)

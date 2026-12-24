@@ -1,7 +1,8 @@
 # Commands
 
 `hushed` has two commands. `python -m hushed ...` works the same as `hushed ...`. Instead of
-`hushed run`, a program can also [`import hushed`](#import-hushed).
+`hushed run`, a program can also [`import hushed`](#import-hushed), and tests can run with
+[`pytest --hushed`](pytest.md).
 
 ## `hushed run`
 
@@ -12,7 +13,8 @@ hushed run [OPTIONS] -m MODULE [ARGS]...
 
 Runs a script, a folder with a `__main__.py`, or (with `-m`) a module, exactly as `python` would:
 same `sys.argv`, same `sys.path[0]`, and `__name__ == "__main__"`. The script's output is untouched.
-The report goes to stderr when the script ends, even if it crashed or was stopped with Ctrl+C.
+The report goes to stderr when the script is done, which includes the threads it left running and its
+`atexit` handlers, and also after a crash or Ctrl+C.
 
 Options go **before** the script; everything after the script name is passed to the script:
 
@@ -26,8 +28,11 @@ hushed run --all job.py --verbose     # --all is for hushed, --verbose is for jo
 | `--all` | Also list errors that were caught on purpose (without it they are only counted), and the functions that never ran in every watched file, not only in the script itself. |
 | `--exceptions-only` | Skip timing. The script runs at full speed, and only swallowed errors are reported. |
 | `--fail-on-swallowed` | Exit with code 3 if the script succeeded but errors were swallowed. Meant for CI. |
+| `--strict` | Also count errors that a handler for a specific type silently ignored, or that `gather()` returned as a result ([more](report.md#strict)). |
+| `--baseline FILE` | Accept the errors listed in `FILE`, so only new ones count as swallowed ([more](report.md#accepting-errors-you-know-about)). |
+| `--write-baseline FILE` | List the errors swallowed in this run in `FILE`, to use with `--baseline`. The exit code is the script's own. |
 | `--json FILE` | Also write the full report to `FILE` as JSON ([format](report.md#json-format)). |
-| `--include DIR` | Also watch code under `DIR`. Repeat it for more folders. |
+| `--include DIR` | Also watch the code in `DIR`, wherever it is. Repeat it for more folders. |
 | `--top N` | How many functions the timing table shows (default 10). |
 
 ### Which code is watched
@@ -39,9 +44,13 @@ hushed reports on your code, not on the libraries it calls. It watches:
 - the current directory (for `hushed run -m package.module`),
 - and every folder given with `--include`.
 
-The standard library and installed packages (anything in `site-packages` or `dist-packages`) are
-never watched. An error raised inside a library still shows up if it reaches your code: hushed then
-reports the line in your code that called the library.
+The standard library and installed packages (anything in `site-packages` or `dist-packages`) aren't
+watched, unless `--include` names a folder inside them. An error raised inside a library still shows up
+if it reaches your code: hushed then reports the line in your code that called the library.
+
+When nothing was swallowed, the report says how many files it watched: `✓ no swallowed errors  (3 files
+watched)`. If that's fewer than you expect, your code is somewhere else, for example in `site-packages`
+because the program is installed. Name its folder with `--include`.
 
 ### Exit codes
 
@@ -51,7 +60,7 @@ reports the line in your code that called the library.
 | 1 | the script crashed with an uncaught exception (Python's normal traceback is printed too) |
 | 130 | the script was stopped with Ctrl+C |
 | 3 | `--fail-on-swallowed` was given, the script succeeded, and errors were swallowed |
-| 2 | hushed itself could not start: bad arguments, no such file, or Python older than 3.12 |
+| 2 | hushed itself could not start: bad arguments, no such file or folder, a baseline it can't read, or Python older than 3.12 |
 
 ## `hushed analyze`
 
@@ -68,6 +77,7 @@ value or yields, whether it has a docstring) and every `except` block that can h
 
 | Option | What it does |
 | --- | --- |
+| `--strict` | Also list handlers for specific types that silently ignore the error, like `except KeyError: pass`. |
 | `-v`, `--verbose` | Also list `print()` calls and assigned variables, per function. |
 | `--json FILE` | Also write the result to `FILE` as JSON ([format](report.md#json-format)). |
 
@@ -94,7 +104,8 @@ are listed as never run.
 It watches the same code `hushed run` would: the folder of the script Python was started with, or
 the current directory for `python -m`. It never changes the program's exit code. Inside
 `hushed run` the import does nothing, so the report isn't printed twice. `multiprocessing` workers
-and forked children don't print reports of their own.
+and forked children don't print reports of their own; the report [says](report.md) that they weren't
+watched.
 
 Its options are environment variables, so they can be changed without touching the code:
 
@@ -103,6 +114,9 @@ Its options are environment variables, so they can be changed without touching t
 | `HUSHED=0` | (no option) Make `import hushed` do nothing, without removing the line. |
 | `HUSHED_ALL=1` | `--all` |
 | `HUSHED_EXCEPTIONS_ONLY=1` | `--exceptions-only` |
+| `HUSHED_STRICT=1` | `--strict` |
+| `HUSHED_BASELINE=FILE` | `--baseline FILE`. If the file can't be read, hushed says so and the program runs anyway. |
+| `HUSHED_WRITE_BASELINE=FILE` | `--write-baseline FILE` |
 | `HUSHED_JSON=FILE` | `--json FILE` |
 | `HUSHED_INCLUDE=DIR` | `--include DIR`; separate several folders with `:` (`;` on Windows) |
 | `HUSHED_TOP=N` | `--top N` |

@@ -1,0 +1,83 @@
+//! Library functions that say what became of an error when no exception event does: something
+//! formats its traceback, or asyncio puts it in a list of results. They are recognised by their code
+//! object when they start, and their arguments are read from their frame. Nothing is patched.
+
+use pyo3::prelude::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hook {
+    /// `TracebackException(type, error, traceback)`: every traceback the standard library prints
+    /// or formats goes through it, and so does every one that `logging` writes.
+    Traceback,
+    /// A logging library or error tracker is given an error, or takes the one being handled.
+    Report,
+    /// `gather()` makes its future.
+    Gather,
+    /// One of the awaitables given to `gather()` is done.
+    GatherDone,
+    /// asyncio logs an error that nobody else took care of ("Task exception was never retrieved").
+    Complaint,
+    /// `multiprocessing` starts a worker process.
+    Worker,
+    /// `subprocess` starts a program.
+    Subprocess,
+}
+
+/// Functions known by module and name.
+const KNOWN: [(&str, &str, Hook); 8] = [
+    ("traceback", "TracebackException.__init__", Hook::Traceback),
+    ("rich.traceback", "Traceback.extract", Hook::Report),
+    // pytest reports every error it makes one of these of: failed tests, skipped ones, ...
+    ("_pytest._code.code", "ExceptionInfo.from_exc_info", Hook::Report),
+    ("asyncio.tasks", "_GatheringFuture.__init__", Hook::Gather),
+    ("asyncio.tasks", "gather.<locals>._done_callback", Hook::GatherDone),
+    (
+        "asyncio.base_events",
+        "BaseEventLoop.default_exception_handler",
+        Hook::Complaint,
+    ),
+    ("multiprocessing.process", "BaseProcess.start", Hook::Worker),
+    ("subprocess", "Popen._execute_child", Hook::Subprocess),
+];
+/// Library functions that do this whatever library they are in.
+const REPORTERS: [&str; 3] = ["capture_exception", "format_exception", "print_exception"];
+
+/// The hook for a function that isn't the user's, if it is one of these.
+pub fn find(code: &Bound<'_, PyAny>) -> Option<Hook> {
+    let qualname: String = code.getattr("co_qualname").ok()?.extract().ok()?;
+    let known = KNOWN
+        .iter()
+        .find(|(module, name, _)| *name == qualname && is_function(code, module, name));
+    if let Some((_, _, hook)) = known {
+        return Some(*hook);
+    }
+    let reports = qualname
+        .rsplit('.')
+        .next()
+        .is_some_and(|name| REPORTERS.contains(&name));
+    // those in `traceback` itself end up in `TracebackException`, which knows if there is a traceback
+    (reports && !is_function(code, "traceback", &qualname)).then_some(Hook::Report)
+}
+
+/// Is this the code of the function with this qualified name in this module?
+fn is_function(code: &Bound<'_, PyAny>, module: &str, name: &str) -> bool {
+    let check = || -> PyResult<bool> {
+        let modules = code.py().import("sys")?.getattr("modules")?;
+        let mut found = modules.get_item(module)?;
+        let (outer, inner) = match name.split_once(".<locals>.") {
+            Some((outer, _)) => (outer, true),
+            None => (name, false),
+        };
+        for part in outer.split('.') {
+            found = found.getattr(part)?;
+        }
+        let found = found.getattr("__code__")?;
+        if !inner {
+            return Ok(found.is(code));
+        }
+        // a nested function's code is one of the constants of the function around it
+        let mut constants = found.getattr("co_consts")?.try_iter()?;
+        Ok(constants.any(|c| c.is_ok_and(|c| c.is(code))))
+    };
+    check().unwrap_or(false)
+}

@@ -13,6 +13,22 @@ First release as `hushed`.
   frozen standard library modules).
 - The report counts each swallowed error once, with how often it happened in all, and lists the
   functions that never ran in the script's own file (in every watched file with `--all`).
+- `--strict` also counts an error that a handler for a specific type silently ignored
+  (`except ConnectionError: return None`) or `contextlib.suppress` dropped. `hushed analyze --strict`
+  lists such handlers.
+- An error counts as logged when its traceback was really written, also when a helper, a framework
+  (Flask, `unittest`, ...) or an error tracker did it for the handler.
+- Errors in asyncio tasks: one that ended a task nobody awaited counts as swallowed, and one that
+  `gather(return_exceptions=True)` returned is listed when nothing raised or logged it.
+- The report names the worker processes, forked children and Python subprocesses it did not see into,
+  instead of ending in "no swallowed errors". When it does end that way, it says how many files it
+  watched.
+- `--include` watches any folder, also one in `site-packages`.
+- Accept errors you know about: `# hushed: ignore` on an `except` line (or `# hushed: ignore[OSError]`
+  for some types only), or a baseline of everything swallowed today (`--write-baseline`, `--baseline`),
+  so that only new errors count.
+- `pytest --hushed` reports the errors that the code under test swallowed, and the test each one happened
+  in; `--hushed-fail` fails the run. It works with pytest-xdist.
 - `import hushed` at the top of a program gives the same report when the program exits, without
   changing how it is started. Options are environment variables (`HUSHED_JSON`, `HUSHED_ALL`, ...),
   and `HUSHED=0` turns it off.

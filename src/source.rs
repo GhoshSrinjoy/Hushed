@@ -2,7 +2,7 @@
 
 use indexmap::IndexMap;
 use serde::Serialize;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use tree_sitter::{Node, Parser, Tree};
 
 const BROAD: [&str; 2] = ["Exception", "BaseException"];
@@ -66,7 +66,25 @@ pub struct Handler {
     pub broad: bool,     // bare, `Exception` or `BaseException`
     pub verdict: &'static str,
     pub clause: String,
+    pub accepts: Vec<String>, // the types its `# hushed: ignore` comment names, or "*" for all
     pub hides_errors: bool,
+}
+
+impl Handler {
+    /// A handler for specific types expected that error, whatever it does with it. With `strict`
+    /// it swallows the error too when it ignores it without a trace.
+    pub fn swallows(&self, strict: bool) -> bool {
+        match self.verdict {
+            "ignored" => self.broad || strict,
+            "printed" | "logged-message" | "fallback" => self.broad,
+            _ => false,
+        }
+    }
+}
+
+/// Does a `# hushed: ignore` comment naming `types` accept an exception with these classes?
+pub fn accepts(types: &[String], bases: &HashSet<&str>) -> bool {
+    types.iter().any(|t| t == "*" || bases.contains(t.as_str()))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -92,29 +110,35 @@ pub struct FileReport {
     pub error: Option<String>,
 }
 
+/// `# hushed: ignore` comments: line -> the types they name.
+type Ignores = HashMap<usize, Vec<String>>;
+
 pub struct Parsed {
     source: Vec<u8>,
     tree: Tree,
+    ignores: Ignores,
     pub report: FileReport,
 }
 
 /// Where a runtime exception was caught, read back from the source.
 pub enum Site<'p> {
     Except(&'p Handler),
-    With,
+    With { suppress: bool }, // is it `contextlib.suppress`?
     Finally,
     Unknown,
 }
 
-pub fn analyze_file(path: &str) -> FileReport {
-    parse(path).map(|p| p.report).unwrap_or_else(|error| FileReport {
-        path: path.to_owned(),
-        error: Some(error),
-        ..Default::default()
-    })
+pub fn analyze_file(path: &str, strict: bool) -> FileReport {
+    parse(path, strict)
+        .map(|p| p.report)
+        .unwrap_or_else(|error| FileReport {
+            path: path.to_owned(),
+            error: Some(error),
+            ..Default::default()
+        })
 }
 
-pub fn parse(path: &str) -> Result<Parsed, String> {
+pub fn parse(path: &str, strict: bool) -> Result<Parsed, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let body = if bytes.starts_with(b"\xef\xbb\xbf") {
         bytes[3..].to_vec()
@@ -134,11 +158,14 @@ pub fn parse(path: &str) -> Result<Parsed, String> {
         ..Default::default()
     };
     let root = tree.root_node();
+    let ignores = ignores(root, &source);
     if root.has_error() {
         report.error = Some(format!("syntax error at line {}", first_error_line(root)));
     } else {
         let mut c = Collector {
             src: &source,
+            strict,
+            ignores: ignores.clone(),
             stack: vec![("module", "<module>".into())],
             ..Collector::default()
         };
@@ -146,14 +173,24 @@ pub fn parse(path: &str) -> Result<Parsed, String> {
         (report.functions, report.handlers, report.prints, report.variables) =
             (c.functions, c.handlers, c.prints, c.variables);
     }
-    Ok(Parsed { source, tree, report })
+    Ok(Parsed {
+        source,
+        tree,
+        ignores,
+        report,
+    })
 }
 
 impl Parsed {
+    /// The types a `# hushed: ignore` comment on this line names.
+    pub fn ignored_at(&self, line: usize) -> &[String] {
+        self.ignores.get(&line).map_or(&[], Vec::as_slice)
+    }
+
     /// Find the construct that caught an exception at `line`. Python reports the first clause of a
     /// try statement as the catch point even when a later clause matched, so the clause is picked
     /// by matching the exception's class names (`type_names`: every class in its MRO).
-    pub fn catch_site(&self, line: usize, type_names: &HashSet<String>) -> Site<'_> {
+    pub fn catch_site(&self, line: usize, type_names: &HashSet<&str>) -> Site<'_> {
         let mut innermost: Option<Node> = None;
         let mut stack = vec![self.tree.root_node()];
         while let Some(n) = stack.pop() {
@@ -162,7 +199,10 @@ impl Parsed {
                 continue;
             }
             match n.kind() {
-                "with_statement" if start == line => return Site::With,
+                "with_statement" if start == line => {
+                    let suppress = is_suppress(n, &self.source);
+                    return Site::With { suppress };
+                }
                 "try_statement" if innermost.is_none_or(|t| start > line_of(t)) => innermost = Some(n),
                 _ => {}
             }
@@ -191,10 +231,12 @@ impl Parsed {
         }
     }
 
-    fn matches(&self, clause: Node, type_names: &HashSet<String>) -> bool {
+    fn matches(&self, clause: Node, type_names: &HashSet<&str>) -> bool {
         match caught_types(clause) {
             None => true,
-            Some(expr) => identifiers(expr, &self.source).iter().any(|n| type_names.contains(n)),
+            Some(expr) => identifiers(expr, &self.source)
+                .iter()
+                .any(|n| type_names.contains(n.as_str())),
         }
     }
 }
@@ -204,6 +246,8 @@ impl Parsed {
 #[derive(Default)]
 struct Collector<'s> {
     src: &'s [u8],
+    strict: bool,
+    ignores: Ignores,
     stack: Vec<(&'static str, String)>, // (kind, qualified name)
     functions: Vec<Function>,
     handlers: Vec<Handler>,
@@ -279,7 +323,8 @@ impl Collector<'_> {
                 self.visit_children(node);
             }
             "except_clause" => {
-                self.handlers.push(handler(node, &self.scope(), src));
+                self.handlers
+                    .push(handler(node, &self.scope(), src, &self.ignores, self.strict));
                 if let Some(alias) = node
                     .child_by_field_name("value")
                     .and_then(|v| v.child_by_field_name("alias"))
@@ -367,9 +412,9 @@ impl Collector<'_> {
 
 // ---------------------------------------------------------------- except blocks
 
-fn handler(node: Node, scope: &str, src: &[u8]) -> Handler {
+fn handler(node: Node, scope: &str, src: &[u8], ignores: &Ignores, strict: bool) -> Handler {
     let types = caught_types(node);
-    let catches = types.map(|t| text(t, src).to_owned()).unwrap_or_default();
+    let catches = types.map(|t| one_line(text(t, src))).unwrap_or_default();
     let broad = types.is_none_or(|t| identifiers(t, src).iter().any(|n| BROAD.contains(&n.as_str())));
     let verdict = named(node)
         .into_iter()
@@ -380,7 +425,10 @@ fn handler(node: Node, scope: &str, src: &[u8]) -> Handler {
     } else {
         ""
     };
-    Handler {
+    // the comment can be on any line of the clause itself, up to its colon
+    let colon = children(node).iter().find(|c| c.kind() == ":").map(|c| line_of(*c));
+    let accepts = (line_of(node)..=colon.unwrap_or(line_of(node))).find_map(|line| ignores.get(&line));
+    let mut handler = Handler {
         line: line_of(node),
         scope: scope.to_owned(),
         clause: if catches.is_empty() {
@@ -391,9 +439,56 @@ fn handler(node: Node, scope: &str, src: &[u8]) -> Handler {
         catches,
         broad,
         verdict,
-        // a handler for specific types expected that error, whatever it does with it
-        hides_errors: broad && matches!(verdict, "ignored" | "printed" | "logged-message" | "fallback"),
+        accepts: accepts.cloned().unwrap_or_default(),
+        hides_errors: false,
+    };
+    handler.hides_errors = handler.swallows(strict) && !handler.accepts.iter().any(|t| t == "*");
+    handler
+}
+
+fn ignores(root: Node, src: &[u8]) -> Ignores {
+    let mut found = Ignores::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "comment" {
+            if let Some(types) = ignored_types(text(n, src)) {
+                found.insert(line_of(n), types);
+            }
+        }
+        stack.extend(children(n));
     }
+    found
+}
+
+/// The types named by `# hushed: ignore[OSError, json.JSONDecodeError]`, or "*" for a plain
+/// `# hushed: ignore`. It can follow another comment (`# noqa: BLE001  # hushed: ignore`).
+fn ignored_types(comment: &str) -> Option<Vec<String>> {
+    let (before, after) = comment.split_once("hushed:")?;
+    let rest = after.trim_start().strip_prefix("ignore")?;
+    if !before.trim_end().ends_with('#') || rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(match rest.trim_start().strip_prefix('[') {
+        Some(list) => list
+            .split(']')
+            .next()?
+            .split(',')
+            .filter_map(|name| name.trim().rsplit('.').next())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        None => vec!["*".into()],
+    })
+}
+
+/// A tuple of types written over several lines, as it would look on one.
+fn one_line(types: &str) -> String {
+    let words: Vec<&str> = types.split_whitespace().collect();
+    words
+        .join(" ")
+        .replace("( ", "(")
+        .replace(", )", ")")
+        .replace(" )", ")")
 }
 
 /// The type expression of an `except` clause (without its `as name`), or None for a bare `except:`.
@@ -411,7 +506,7 @@ fn classify(block: Node, src: &[u8]) -> &'static str {
     if own.iter().any(|n| n.kind() == "raise_statement") {
         return "reraised";
     }
-    if named(block).iter().all(|s| is_trivial(*s)) {
+    if named(block).iter().all(|s| is_trivial(*s, src)) {
         return "ignored";
     }
     let calls: Vec<Node> = own.into_iter().filter(|n| n.kind() == "call").collect();
@@ -437,15 +532,57 @@ fn classify(block: Node, src: &[u8]) -> &'static str {
     }
 }
 
-fn is_trivial(stmt: Node) -> bool {
+/// A statement that does nothing about the error: it skips it, or goes on with an empty value.
+fn is_trivial(stmt: Node, src: &[u8]) -> bool {
     match stmt.kind() {
         "pass_statement" | "continue_statement" | "break_statement" => true,
-        "expression_statement" => matches!(named(stmt).as_slice(), [only] if CONSTANTS.contains(&only.kind())),
-        "return_statement" => {
-            matches!(named(stmt).as_slice(), [] | [_]) && named(stmt).iter().all(|v| v.kind() == "none")
+        "expression_statement" => match named(stmt).as_slice() {
+            [only] if only.kind() == "assignment" => assigned(*only).is_some_and(|v| is_empty(v, src)),
+            [only] => CONSTANTS.contains(&only.kind()),
+            _ => false,
+        },
+        "return_statement" => named(stmt).iter().all(|v| is_empty(*v, src)),
+        _ => false,
+    }
+}
+
+/// The value of an assignment, also of a chained one (`a = b = None`).
+fn assigned(assignment: Node) -> Option<Node> {
+    let right = assignment.child_by_field_name("right")?;
+    if right.kind() == "assignment" {
+        assigned(right)
+    } else {
+        Some(right)
+    }
+}
+
+/// A value that says nothing: `None`, `0`, `""`, `[]`, `{}`, `()`, `set()`, or several of them. Not
+/// `False`: that is how a check answers "no", and how a function says it failed.
+fn is_empty(value: Node, src: &[u8]) -> bool {
+    let parts = named(value);
+    match value.kind() {
+        "none" => true,
+        "integer" | "float" | "string" => is_falsy(value, src),
+        "list" | "dictionary" => parts.is_empty(),
+        "tuple" | "expression_list" | "parenthesized_expression" => parts.iter().all(|v| is_empty(*v, src)),
+        "call" => {
+            matches!(call_name(value, src), "dict" | "list" | "set" | "tuple" | "frozenset")
+                && value
+                    .child_by_field_name("arguments")
+                    .is_some_and(|args| args.kind() == "argument_list" && named(args).is_empty())
         }
         _ => false,
     }
+}
+
+fn is_suppress(with: Node, src: &[u8]) -> bool {
+    let clause = named(with).into_iter().find(|n| n.kind() == "with_clause");
+    clause.is_some_and(|clause| {
+        named(clause)
+            .iter()
+            .filter_map(|item| item.child_by_field_name("value"))
+            .any(|value| value.kind() == "call" && call_name(value, src) == "suppress")
+    })
 }
 
 fn is_falsy(value: Node, src: &[u8]) -> bool {

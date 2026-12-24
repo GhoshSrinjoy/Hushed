@@ -1,5 +1,7 @@
 //! The command line: `hushed run ...` and `hushed analyze ...`.
 
+use crate::baseline::Baseline;
+use crate::judge::{Rules, RunResult};
 use crate::{paths, report, source, tracer};
 use clap::{Args, Parser, Subcommand};
 use pyo3::prelude::*;
@@ -51,7 +53,16 @@ struct RunArgs {
     /// Exit with code 3 when errors were swallowed but the script itself succeeded
     #[arg(long)]
     fail_on_swallowed: bool,
-    /// Also watch code under DIR (default: the script's folder)
+    /// Also count errors that a handler for specific types silently ignored
+    #[arg(long)]
+    strict: bool,
+    /// Accept the errors listed in FILE, so only new ones count as swallowed
+    #[arg(long, value_name = "FILE")]
+    baseline: Option<String>,
+    /// List the errors swallowed in this run in FILE, for --baseline
+    #[arg(long, value_name = "FILE", conflicts_with = "baseline")]
+    write_baseline: Option<String>,
+    /// Also watch the code in DIR (default: the script's folder)
     #[arg(long, value_name = "DIR")]
     include: Vec<String>,
     /// Also write the report as JSON to FILE
@@ -70,6 +81,9 @@ struct AnalyzeArgs {
     /// Python files or folders
     #[arg(required = true, value_name = "PATH")]
     paths: Vec<String>,
+    /// Also list handlers for specific types that silently ignore the error
+    #[arg(long)]
+    strict: bool,
     /// Also list print() calls and assigned variables
     #[arg(short, long)]
     verbose: bool,
@@ -109,7 +123,20 @@ fn run(py: Python<'_>, args: RunArgs) -> PyResult<i32> {
     } else {
         return complain(py, &format!("can't open file '{target}': no such file"));
     };
+    if let Err(e) = paths::check(&args.include) {
+        return complain(py, &e);
+    }
     roots.extend(args.include);
+    let rules = match args.baseline.as_deref().map(Baseline::read).transpose() {
+        Ok(baseline) => Rules {
+            strict: args.strict,
+            baseline,
+        },
+        Err(e) => return complain(py, &e),
+    };
+    // before the script runs, because it may change the current directory
+    let json = args.json.map(|f| paths::absolute(&f));
+    let new_baseline = args.write_baseline.map(|f| paths::absolute(&f));
     let options = tracer::Options {
         target,
         args: args.command[1..].to_vec(),
@@ -117,21 +144,28 @@ fn run(py: Python<'_>, args: RunArgs) -> PyResult<i32> {
         roots,
         timing: !args.exceptions_only,
         all: args.all,
+        rules,
     };
-    let result = tracer::run(py, &options)?;
+    let (result, report) = tracer::run(py, &options)?;
+    if !report {
+        return Ok(result.exit_code);
+    }
     let _ = py.import("sys")?.getattr("stdout")?.call_method0("flush"); // the script's output first
-    report::print_run(py, &result, args.all, args.top, "--all")?;
-    if let Some(file) = &args.json {
-        if let Err(e) = write_json(file, &report::run_json(&result)) {
-            return complain(py, &e);
-        }
+    report::print_run(py, &result, args.all, args.top, &report::OPTIONS)?;
+    match write_files(&result, json.as_deref(), new_baseline.as_deref()) {
+        Ok(None) => {}
+        Ok(Some(message)) => say(py, &message)?,
+        Err(e) => return complain(py, &e),
     }
     let hidden = result.swallowed.iter().any(|s| s.hidden);
-    Ok(if args.fail_on_swallowed && result.exit_code == 0 && hidden {
-        3
-    } else {
-        result.exit_code
-    })
+    // errors just written to a baseline are accepted
+    Ok(
+        if args.fail_on_swallowed && result.exit_code == 0 && hidden && new_baseline.is_none() {
+            3
+        } else {
+            result.exit_code
+        },
+    )
 }
 
 fn analyze(py: Python<'_>, args: AnalyzeArgs) -> PyResult<i32> {
@@ -139,7 +173,7 @@ fn analyze(py: Python<'_>, args: AnalyzeArgs) -> PyResult<i32> {
     if files.is_empty() {
         return complain(py, "no Python files found");
     }
-    let reports: Vec<source::FileReport> = files.iter().map(|f| source::analyze_file(f)).collect();
+    let reports: Vec<source::FileReport> = files.iter().map(|f| source::analyze_file(f, args.strict)).collect();
     report::print_analysis(py, &reports, args.verbose)?;
     if let Some(file) = &args.json {
         if let Err(e) = write_json(file, &report::analysis_json(&reports)) {
@@ -179,13 +213,38 @@ fn python_files(path: &str) -> Vec<String> {
     found
 }
 
+/// Write the files a run was asked for: the JSON report and a new baseline. Returns what to say
+/// about that.
+pub fn write_files(
+    result: &RunResult,
+    json: Option<&str>,
+    new_baseline: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(file) = json {
+        write_json(file, &report::run_json(result))?;
+    }
+    let Some(file) = new_baseline else {
+        return Ok(None);
+    };
+    let baseline = Baseline::of(&result.swallowed);
+    baseline.write(file)?;
+    let n = baseline.len();
+    let what = if n == 1 { "swallowed error" } else { "swallowed errors" };
+    Ok(Some(format!("wrote {n} {what} to {file}")))
+}
+
 pub fn write_json(file: &str, data: &serde_json::Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
     std::fs::write(file, text + "\n").map_err(|e| format!("can't write {file}: {e}"))
 }
 
-pub fn complain(py: Python<'_>, message: &str) -> PyResult<i32> {
+pub fn say(py: Python<'_>, message: &str) -> PyResult<()> {
     let stderr = py.import("sys")?.getattr("stderr")?;
     stderr.call_method1("write", (format!("hushed: {message}\n"),))?;
+    Ok(())
+}
+
+pub fn complain(py: Python<'_>, message: &str) -> PyResult<i32> {
+    say(py, message)?;
     Ok(2)
 }

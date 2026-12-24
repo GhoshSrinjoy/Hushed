@@ -12,14 +12,16 @@ It listens to these events:
 
 | Event | Used for |
 | --- | --- |
-| `PY_START`, `PY_RESUME`, `PY_THROW` | a function starting, or a generator or coroutine resuming |
+| `PY_START` | a function starting: counts calls, and recognises the library functions below |
+| `PY_RESUME`, `PY_THROW` | a generator or coroutine resuming |
 | `PY_RETURN`, `PY_YIELD`, `PY_UNWIND` | a function finishing, suspending, or exiting with an exception |
 | `RAISE` | an exception being raised, or passing through a frame |
 | `EXCEPTION_HANDLED` | an exception landing in a handler |
 | `RERAISE` | a handler (or `finally`, or a `with` exit) passing the exception on |
 
-An exception is swallowed if it lands in a handler and isn't raised again before it's forgotten.
-hushed then reads the source of whatever caught it (see [the rules](report.md#when-an-error-counts-as-swallowed)).
+An exception is swallowed if it lands in a handler and isn't raised again before it's forgotten, or if
+the last function it left was the coroutine of an asyncio task: asyncio catches it there in C code,
+which causes no event. hushed then reads the source of whatever caught it (see [the rules](report.md#when-an-error-counts-as-swallowed)).
 
 ## Never holding on to an exception
 
@@ -28,6 +30,29 @@ local variable along the way. Files would stay open longer, objects would be fre
 program could behave differently. hushed follows each exception by its address only. It tells a
 new exception at a reused address apart from the original by checking where that exception's
 traceback starts.
+
+An error raised while another one is being handled carries that one along (`__context__`,
+`__cause__`), so the first one isn't lost: it shows up in the traceback of the second. That only
+holds once the second error leaves the handler. If it is caught inside, like the `KeyError` in
+`except Exception: try: notify() except KeyError: pass`, the first error is still swallowed.
+
+## Library functions it recognises
+
+Some things that decide what became of an error happen without any exception event. hushed notices
+them by the library function that does them. When one of these starts, it reads the function's
+arguments from its frame. It doesn't replace or wrap anything.
+
+| Function | What it says |
+| --- | --- |
+| `traceback.TracebackException` | the traceback is being formatted: by `logging`, `traceback.print_exc()`, `unittest`, ... |
+| `capture_exception`, `format_exception` and `print_exception` in any library, and `rich.traceback.Traceback.extract` | an error tracker or a logging library has the error |
+| `_pytest`'s `ExceptionInfo.from_exc_info` | pytest is reporting the error: a failed test, a skipped one, ... |
+| `asyncio.gather` | which errors it returned as results, and where it was called |
+| the event loop's `default_exception_handler` | asyncio logged an error itself because nobody awaited its task |
+| `multiprocessing`'s `start()`, `subprocess.Popen` | the program started another process |
+
+They are found by their code object, so a function of yours with the same name isn't mistaken for one,
+and if a library changes, the worst case is that its handlers are judged by their source alone.
 
 ## The Rust engine
 
@@ -56,13 +81,13 @@ rounding error. `--exceptions-only` costs nothing measurable, because exceptions
 
 ## Limitations
 
-- Only the main process is watched, not subprocesses or `multiprocessing` workers.
+- Only the main process is watched. The report names the worker processes and Python programs of
+  yours that ran without it. A script started with `subprocess` can report its own errors with
+  `import hushed` as its first line.
 - With `import hushed`, code that ran before the import isn't watched. If the program ends with
   `os._exit()` or is killed, no report is printed, because `atexit` handlers don't run.
 - An error caught inside C code (for example `hasattr()`, or `getattr()` with a default) never
   reaches a Python handler, so hushed can't see it.
-- With Python's default C implementation of asyncio, an error stored in a task that is never
-  awaited is invisible to hushed. asyncio itself logs those as "Task exception was never retrieved".
 - hushed uses `sys.monitoring` tool id 3, or 4 if 3 is taken. If something else in the process
   uses both, `hushed run` stops with an error, and `import hushed` prints a warning and lets the
   program run unwatched.

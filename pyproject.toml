@@ -15,6 +15,7 @@ keywords = ["exceptions", "error handling", "debugging", "profiling", "tracing",
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
+    "Framework :: Pytest",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
@@ -36,6 +37,10 @@ Changelog = "https://github.com/GhoshSrinjoy/Hushed/blob/main/CHANGELOG.md"
 [project.scripts]
 hushed = "hushed.__main__:main"
 
+[project.entry-points.pytest11]
+hushed = "pytest_hushed"
+
 [tool.maturin]
 module-name = "hushed._native"
+python-packages = ["hushed", "pytest_hushed"]
 features = ["pyo3/extension-module"]

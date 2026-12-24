@@ -10,12 +10,15 @@ In README.md, examples/README.md and docs/*.md, a marker comment fills the fence
 - `<!-- run: COMMAND -->`: COMMAND runs and nothing is shown, for example to write a file that the
   next command reads.
 
-Commands look like `python examples/quickstart.py`, `hushed run examples/pipeline.py` or
-`HUSHED_ALL=1 python ...`. They run from a copy of examples/, so files they write stay out of the
-repository. Needs hushed built in place (`maturin develop`) or installed. Times change from run to run.
+Commands look like `python examples/quickstart.py`, `hushed run examples/pipeline.py`,
+`pytest --hushed examples/shop` or `HUSHED_ALL=1 python ...`. They run from a copy of examples/, so files
+they write stay out of the repository. Needs hushed built in place (`maturin develop`) or installed, and
+pytest; without pytest, the blocks that show it stay as they are. Times change from run to run.
 """
 import contextlib
 import glob
+import importlib.metadata
+import importlib.util
 import os
 import re
 import shlex
@@ -28,13 +31,20 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOCS = ["README.md", os.path.join("examples", "README.md")] + sorted(
     os.path.relpath(p, ROOT) for p in glob.glob(os.path.join(ROOT, "docs", "*.md")))
 MARKER = re.compile(r"<!-- (file|output|run): (.+?) -->\n(?:(```[a-z]*\n).*?```\n)?", re.S)
-PROGRAMS = {"python": [sys.executable], "hushed": [sys.executable, "-m", "hushed"]}
+PROGRAMS = {
+    "python": [sys.executable],
+    "hushed": [sys.executable, "-m", "hushed"],
+    "pytest": [sys.executable, "-m", "pytest", "-p", "no:cacheprovider"],
+}
+if not importlib.metadata.entry_points(group="pytest11", name="hushed"):  # built in place, not installed
+    PROGRAMS["pytest"] += ["-p", "pytest_hushed"]
 
 
 def run(command, work):
     words = shlex.split(command)
-    env = {**os.environ, "NO_COLOR": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
-    env.pop("FORCE_COLOR", None)
+    env = {**os.environ, "NO_COLOR": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1", "COLUMNS": "80"}
+    for name in ("FORCE_COLOR", "PYTEST_ADDOPTS"):
+        env.pop(name, None)
     if glob.glob(os.path.join(ROOT, "hushed", "_native*")):  # built in place: use the checkout
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [ROOT, os.environ.get("PYTHONPATH")]))
     while "=" in words[0]:
@@ -53,6 +63,8 @@ def run(command, work):
 def fill(text, work):
     def block(m):
         kind, arg, fence = m.groups()
+        if arg.startswith("pytest ") and not importlib.util.find_spec("pytest"):
+            return m.group(0)
         if kind == "run":
             run(arg, work)
             return m.group(0)

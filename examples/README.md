@@ -5,6 +5,7 @@
 | [`quickstart.py`](quickstart.py) | `import hushed`: one line at the top, and the report when the program exits |
 | [`app/`](app/main.py) | `import hushed` in an app with several modules and a thread pool |
 | [`crash.py`](crash.py) | a crash whose real cause was swallowed earlier |
+| [`shop/`](shop/shop.py) | `pytest --hushed`: tests that pass although the code is broken |
 | [`pipeline.py`](pipeline.py) | `hushed run`: watching a script without changing it |
 | [`check_report.py`](check_report.py) | reading the JSON report from Python, for example to fail a CI job |
 
@@ -25,7 +26,7 @@ finished normally in 0.00s
 ✗ 1 error was swallowed (the run looked fine)
   FileNotFoundError: [Errno 2] No such file or directory: 'config.json'
       raised  load_config  quickstart.py:12
-      caught  load_config  quickstart.py:14  ← `except Exception` took a fallback path
+      caught  load_config  quickstart.py:14  ← `except Exception` silently ignored
   + 1 error was caught on purpose; show them with HUSHED_ALL=1
 
 Time per function  (includes the calls it makes)
@@ -81,12 +82,30 @@ crashed in 0.00s: KeyError: 'database_url' at connect (crash.py:20)
 ✗ 1 error was swallowed
   FileNotFoundError: [Errno 2] No such file or directory: 'config.json'
       raised  load_config  crash.py:13
-      caught  load_config  crash.py:15  ← `except Exception` took a fallback path
+      caught  load_config  crash.py:15  ← `except Exception` silently ignored
 
 Time per function  (includes the calls it makes)
       0.000s  load_config  1 call
       0.000s  connect      1 call
 ```
+
+## shop/
+
+<!-- output: pytest -q --hushed examples/shop -->
+```text
+$ pytest -q --hushed examples/shop
+...                                                                      [100%]
+=================================== hushed ====================================
+✗ 1 error was swallowed (the tests passed)
+  TypeError: can only concatenate str (not "float") to str
+      raised  send_receipt  shop.py:12
+      caught  checkout      shop.py:21  ← `except Exception` silently ignored
+      in      test_shop.py::test_checkout
+  + 1 error was caught on purpose; show them with --hushed-all
+3 passed in 0.01s
+```
+
+Every receipt fails, and `checkout` hides it. More in [Using hushed with pytest](../docs/pytest.md).
 
 ## pipeline.py
 
@@ -97,7 +116,7 @@ warning: could not convert string to float: 'N/A'
 done: 3 records, total 14.49 USD
 
 ── hushed: examples/pipeline.py ────────────────────────────────────
-finished normally in 0.01s
+finished normally in 0.00s
 
 ✗ 3 errors were swallowed (the run looked fine)
   FileNotFoundError: [Errno 2] No such file or directory: 'settings.json'
