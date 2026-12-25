@@ -52,6 +52,8 @@ pub struct Caught {
     pub message: String,    // of the first one
     pub count: u64,
     pub logged: bool, // was its traceback logged or printed (at least once)?
+    #[serde(default)]
+    pub expected: bool, // did a library catch it that knows what to do with this type of error?
     pub raised: Place,
     pub stop: Stop,
     pub caught: Place,
@@ -124,6 +126,7 @@ impl Records {
         join(&mut self.caught, more.caught, key, |a, b| {
             a.count += b.count;
             a.logged |= b.logged;
+            a.expected |= b.expected;
             a.tests.extend(b.tests);
         });
         join(
@@ -272,6 +275,8 @@ impl Place {
             "_process_worker" => true, // of concurrent.futures, and of loky
             "_WorkItem.run" => file.ends_with("/concurrent/futures/thread.py"),
             "worker" => file.ends_with("/pool.py"), // of multiprocessing, and its copies
+            // anyio runs these for other threads, for example each request of Starlette's `TestClient`
+            "BlockingPortal._call_func" => file.ends_with("/anyio/from_thread.py"),
             _ => false,
         }
     }

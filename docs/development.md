@@ -45,7 +45,9 @@ Run both after changing the report or the examples. Times change from run to run
 | `src/auto.rs` | `import hushed`: watching from the import, the report at exit |
 | `src/tracer.rs` | runs the script under `sys.monitoring` and builds the report data |
 | `src/monitor.rs` | the hooks that run on every call, return and exception |
+| `src/monitor/groups.rs` | exception groups, and the parts that `except*` and `split()` make of them |
 | `src/hooks.rs` | library functions that say what became of an error |
+| `src/expected.rs` | which errors a library expects: its own, and those that the program registered a function for |
 | `src/monitor/workers.rs` | the processes that `multiprocessing` and `os.fork()` start: watching them, and collecting what they recorded |
 | `src/children.rs` | which subprocesses run the user's Python code |
 | `src/suite.rs` | `pytest --hushed`: one report for a whole test run, also with several processes |

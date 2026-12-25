@@ -110,7 +110,7 @@ class ThreadPoolTests(unittest.TestCase):
         report = self.report("map_without_reading", "apply_without_reading")
         self.assertEqual(hidden(report), {("_WorkItem.run", "ValueError"): 2, ("worker", "ValueError"): 1})
         self.assertEqual({(s["kind"], s["reason"], s["raised"]["function"]) for s in report["swallowed"]},
-                         {("pool", "kept as the result of a pool task; nothing read it", "work")})
+                         {("pool", "kept as the result of a task; nothing read it", "work")})
 
     def test_the_program_gets_it_as_a_value(self):
         names = "asks", "asks_before_it_is_done", "callback"

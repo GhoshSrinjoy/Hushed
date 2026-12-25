@@ -35,6 +35,8 @@ pub enum Hook {
     Ends,
     /// `subprocess` starts a program.
     Subprocess,
+    /// A framework looks for the function that the program registered for an error.
+    Lookup,
 }
 
 /// Functions known by module and name.
@@ -69,6 +71,14 @@ const ANYWHERE: [(&str, Hook); 7] = [
 ];
 /// Functions and methods of any library that report an error, whatever class they are in.
 const REPORTERS: [&str; 3] = ["capture_exception", "format_exception", "print_exception"];
+/// The same for `Hook::Lookup`. Flask, Quart and Falcon have the first one, Starlette (FastAPI) and Django Ninja the
+/// second, Litestar the third, and Sanic the last.
+const LOOKUPS: [&str; 4] = [
+    "_find_error_handler",
+    "_lookup_exception_handler",
+    "get_exception_handler",
+    "_full_lookup",
+];
 
 /// The hook for a function that isn't the user's, if it is one of these.
 pub fn find(code: &Bound<'_, PyAny>) -> Option<Hook> {
@@ -82,10 +92,11 @@ pub fn find(code: &Bound<'_, PyAny>) -> Option<Hook> {
     if let Some((_, hook)) = ANYWHERE.iter().find(|(name, _)| *name == qualname) {
         return Some(*hook);
     }
-    let reports = qualname
-        .rsplit('.')
-        .next()
-        .is_some_and(|name| REPORTERS.contains(&name));
+    let name = qualname.rsplit('.').next().unwrap_or_default();
+    if LOOKUPS.contains(&name) {
+        return Some(Hook::Lookup);
+    }
+    let reports = REPORTERS.contains(&name);
     // those in `traceback` itself end up in `TracebackException`, which knows if there is a traceback
     (reports && !is_function(code, "traceback", &qualname)).then_some(Hook::Report)
 }

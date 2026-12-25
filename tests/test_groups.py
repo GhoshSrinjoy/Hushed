@@ -46,6 +46,25 @@ def clauses(report):
     return {s["caught"]["function"]: s["handler"]["clause"] for s in report["swallowed"] if s["hidden"]}
 
 
+# Trio takes its own frames off a traceback, and `split()` copies the groups in a group
+NURSERY = """\
+    class Cancelled(BaseException):
+        pass
+
+    def run_task(task):
+        try:
+            task()
+        except BaseException as e:
+            return e.with_traceback(e.__traceback__.tb_next)
+
+    def nursery(*tasks):
+        errors = [e for e in map(run_task, tasks) if e]
+        if errors:
+            _, rest = BaseExceptionGroup("errors in a nursery", errors).split(Cancelled)
+            raise rest
+    """
+
+
 class ExceptStarTests(unittest.TestCase):
     def test_each_clause_answers_for_the_errors_it_got(self):
         source = """\
@@ -333,6 +352,49 @@ class NeverRaisedTests(unittest.TestCase):
             for round in range(5):
                 log(collects_errors)
             """)), {})
+
+
+class NurseryTests(unittest.TestCase):
+    def test_nurseries_in_a_nursery(self):
+        with Project(app="""\
+            import logging
+            from nursery import nursery
+
+            def fails():
+                raise ValueError("bad value")
+
+            def fails_too():
+                raise KeyError("spam")
+
+            def child():
+                nursery(fails, fails_too)
+
+            def deeper():
+                nursery(child, fails)
+
+            def logs(task):
+                try:
+                    nursery(task)
+                except* Exception:
+                    logging.exception("failed")
+
+            def drops_some():
+                try:
+                    nursery(deeper)
+                except* ValueError:
+                    logging.exception("failed")
+                except* Exception:
+                    pass
+
+            for _ in range(3):
+                logs(child)
+                logs(deeper)
+                drops_some()
+            """) as p:
+            p.library("nursery.py", NURSERY)
+            p.run("app.py")
+            self.assertEqual(hidden(p.report()), {("drops_some", "ExceptionGroup"): 3})
+            self.assertEqual({s["caught"]["function"] for s in p.report()["swallowed"]}, {"logs", "drops_some"})
 
 
 if __name__ == "__main__":

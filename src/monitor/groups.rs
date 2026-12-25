@@ -11,7 +11,7 @@
 //!
 //! `except*` also catches a single error. It hands it on in a new group, which is then what is in the handler.
 
-use super::{address, cause, context, handled, traceback};
+use super::{address, cause, context, handled, oldest_entry, traceback};
 use super::{Exception, Fate, Key, Monitor, Pending, State, SwallowKey, Tally};
 use indexmap::IndexSet;
 use pyo3::exceptions::{PyBaseException, PyBaseExceptionGroup};
@@ -141,13 +141,22 @@ impl Monitor {
 
     /// Is this group being followed, or is it a part of one that is? A part is followed by itself from now on,
     /// and has its members. With `gather`, so does the whole one: it takes them back.
-    /// `traceback` is the address of the one that it had when something happened to it last, or 0: only a group
-    /// that Python has made can have been raised without one.
-    pub(super) fn find_group(&self, exc: &Exception<'_>, traceback: usize, gather: bool) -> Option<(usize, u64)> {
+    /// `traceback` is the one that it had when something happened to it last. Only a group that Python has made can
+    /// have been raised without one.
+    pub(super) fn find_group(
+        &self,
+        exc: &Exception<'_>,
+        traceback: Option<&Bound<'_, PyAny>>,
+        gather: bool,
+    ) -> Option<(usize, u64)> {
         let by_python = is_made_by_python(exc);
-        if traceback == 0 && !by_python {
+        if traceback.is_none() && !by_python {
             return None;
         }
+        let newest = traceback.map_or(0, address);
+        let oldest = traceback.map_or(0, |tb| address(&oldest_entry(tb)));
+        // Trio takes the newest entries off: `e.with_traceback(e.__traceback__.tb_next)`
+        let has_it = |p: &Pending| p.newest == newest || oldest != 0 && p.oldest == oldest;
         let (key, made_of, exc_type) = (address(exc), MadeOf::new(exc), exc.get_type().into_any());
         // nobody has seen it when Python has made it: it can have the address of an earlier one, and so can the
         // errors in it
@@ -162,15 +171,16 @@ impl Monitor {
             };
             let this = st.pending.get(&key).map(|p| (key, p.seq));
             let is_inside = |p: &Pending| this.is_some_and(|this| p.behind.contains(&this));
-            let candidates = st.pending.values().filter(|p| {
-                p.newest == traceback && made_of.is_part_of(&p.made_of) && !is_inside(p) && has_the_same(p)
-            });
+            let candidates = st
+                .pending
+                .values()
+                .filter(|p| has_it(p) && made_of.is_part_of(&p.made_of) && !is_inside(p) && has_the_same(p));
             // an earlier group can have had a traceback at the same address
             let family = candidates.max_by_key(|p| p.moved)?.family;
             let known = st
                 .pending
                 .get(&key)
-                .filter(|p| p.family == family && p.newest == traceback && p.made_of == made_of);
+                .filter(|p| p.family == family && has_it(p) && p.made_of == made_of);
             if let Some(p) = known.filter(|p| !gather || p.is_whole()) {
                 return Some((key, p.seq));
             }
@@ -188,7 +198,8 @@ impl Monitor {
             if let Fate::Caught { as_type, .. } = &mut part.fate {
                 *as_type = if *as_type == part.exc_type { exc_type } else { *as_type };
             }
-            (part.exc_type, part.newest, part.made_of) = (exc_type, traceback, made_of);
+            (part.exc_type, part.newest, part.oldest) = (exc_type, newest, oldest);
+            part.made_of = made_of;
             st.follow(key, part);
             st.give_members(key, taken);
             st.seq

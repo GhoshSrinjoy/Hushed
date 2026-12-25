@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0 (2026-12-25)
 
 First release as `hushed`.
 
@@ -11,6 +11,9 @@ First release as `hushed`.
   swallowing an error; a handler for specific types expected it, so it counts as caught on purpose.
   Handlers inside libraries are judged by the same rules, read from the library's source (including
   frozen standard library modules).
+- Errors that a library expects are on purpose too: a framework's own (`raise HTTPException(404)`,
+  `abort(404)`, `Http404`), the types that the program registered a function for
+  (`@app.errorhandler(NoSuchItem)`), and the ones that cancel a task in asyncio, Trio or anyio.
 - The report counts each swallowed error once, with how often it happened in all, and lists the
   functions that never ran in the script's own file (in every watched file with `--all`).
 - `--strict` also counts an error that a handler for a specific type silently ignored

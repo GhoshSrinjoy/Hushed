@@ -248,7 +248,7 @@ class WorkerTests(unittest.TestCase):
         def check(report):
             unread = {(s["raised"]["function"], s["caught"]["function"], s["kind"], s["reason"]): s["count"]
                       for s in report["swallowed"] if s["hidden"]}
-            reason = "kept as the result of a pool task; nothing read it"
+            reason = "kept as the result of a task; nothing read it"
             self.assertEqual(unread, {("Reader.read", "_process_worker", "pool", reason): 1,
                                       ("Reader.read", "worker", "pool", reason): 1})
         self.check = check

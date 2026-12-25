@@ -315,7 +315,8 @@ impl<'r> Judge<'r> {
         // Python prints the traceback of an error that kills a thread or a process, but the program
         // goes on
         let logged = c.logged && !matches!(kind, "thread" | "process");
-        let hidden = (hidden || kind == "process" && c.stop == Stop::Handler) && !logged;
+        let expected = c.expected && kind == "library";
+        let hidden = (hidden || kind == "process" && c.stop == Stop::Handler) && !logged && !expected;
         let ignored = match (&handler, parsed) {
             (Some(h), _) => source::accepts(&h.accepts, &bases),
             (None, Some(p)) => source::accepts(p.ignored_at(c.caught.line), &bases),
@@ -328,7 +329,11 @@ impl<'r> Judge<'r> {
             exc_type: c.exc_type.clone(),
             message: c.message.clone(),
             count: c.count,
-            reason: reason(kind, site, handler.as_ref(), logged, c.stop == Stop::Replaced),
+            reason: if expected && !logged {
+                "caught inside library code, which expects this type of error".into()
+            } else {
+                reason(kind, site, handler.as_ref(), logged, c.stop == Stop::Replaced)
+            },
             raised,
             caught,
             kind,
@@ -424,7 +429,7 @@ fn reason(kind: &str, site: &str, handler: Option<&Handler>, logged: bool, repla
     match kind {
         "thread" => "killed its thread; the rest of the program kept going".into(),
         "process" if site != "process" => "killed its worker process; the rest of the program kept going".into(),
-        "pool" if !logged => "kept as the result of a pool task; nothing read it".into(),
+        "pool" if !logged => "kept as the result of a task; nothing read it".into(),
         "library" => format!("caught inside library code: {judged}"),
         _ => judged,
     }

@@ -87,9 +87,9 @@ file, not a hidden failure.
 | the thread machinery: the error ended a thread while the rest of the program kept going | killed its thread | swallowed |
 | `multiprocessing`: the error ended a worker process | killed its worker process | swallowed; caught on purpose if the program looked at the `exitcode` of the process |
 | asyncio: the error ended a task, and nothing awaited the task or logged the error | ended its asyncio task | swallowed |
-| a pool (`ThreadPoolExecutor`, `ProcessPoolExecutor`, `multiprocessing.pool`), which keeps the error of a task until someone asks for the result | kept as the result of a pool task; nothing read it | swallowed; not listed if `result()` or `get()` raised it, because then it is followed from there |
+| a pool (`ThreadPoolExecutor`, `ProcessPoolExecutor`, `multiprocessing.pool`, anyio's `BlockingPortal`), which keeps the error of a task until someone asks for the result | kept as the result of a task; nothing read it | swallowed; not listed if `result()` or `get()` raised it, because then it is followed from there |
 | `asyncio.gather(..., return_exceptions=True)`, `exception()` of a future, the `error_callback` of a pool | returned as a result by `gather(return_exceptions=True)`, ... | returned as a result, or swallowed [with `--strict`](#strict); caught on purpose if the code then raised or logged it |
-| library code: the standard library, a framework, `concurrent.futures`, ... | caught inside library code, then why | by the same rules, read from the library's source |
+| library code: the standard library, a framework, `concurrent.futures`, ... | caught inside library code, then why | by the same rules, read from the library's source; caught on purpose if the library [expects this type of error](#errors-that-a-library-expects) |
 
 Handlers in library code are judged like yours. A library function that calls your code in a
 `try: ... except Exception: pass` has swallowed your error. `Mapping.get()` catching your
@@ -106,6 +106,31 @@ best prints "Task exception was never retrieved", when it gets around to deletin
 goes for the second error in `await asyncio.gather(a(), b())`, which only raises the first. These have
 no `except` block, so the report shows the last line the error passed as **left** instead of
 **caught**.
+
+### Errors that a library expects
+
+A web framework calls your code in a broad handler, and many errors are just a way to answer a request:
+
+```python
+@app.get("/items/{name}")
+def item(name):
+    if name not in items:
+        raise HTTPException(404)    # the framework catches it and answers "404 Not Found"
+```
+
+So an error that library code caught counts as caught on purpose when the library knows its type:
+
+- **It's the library's own**, like `HTTPException` in FastAPI and `Http404` in Django, or the library imports
+  it by name from another one: the error that `abort(404)` raises in Flask comes from Werkzeug. A class of
+  yours that inherits from one of these counts too. Python's own errors, such as `ValueError`, belong to no
+  library.
+- **Your code registered a function for it**, as with `@app.errorhandler(NoSuchItem)` in Flask or
+  `@app.exception_handler(NoSuchItem)` in FastAPI. This works for Flask, Quart, Starlette, FastAPI, Falcon,
+  Litestar, Sanic and Django Ninja.
+- **It cancels a task**: `CancelledError`, and Trio's `Cancelled`.
+
+A function for every `Exception` says nothing about the type. With `@app.errorhandler(Exception)`, Flask
+doesn't log errors any more, so a bug that ends up there is listed unless your function logs it.
 
 ### Logged by something else
 

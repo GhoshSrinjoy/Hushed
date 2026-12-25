@@ -56,12 +56,16 @@ arguments from its frame. It doesn't replace or wrap anything.
 | `capture_exception`, `format_exception` and `print_exception` in any library, and `rich.traceback.Traceback.extract` | an error tracker or a logging library has the error |
 | `_pytest`'s `ExceptionInfo.from_exc_info` | pytest is reporting the error: a failed test, a skipped one, ... |
 | `asyncio.gather`, a future's `exception()` and `set_exception()`, the results of `multiprocessing.pool` | which errors your code got as a value, and where |
+| `_find_error_handler`, `_lookup_exception_handler`, `get_exception_handler` and `_full_lookup` in any library | a web framework looks for the function that your code registered for an error, so hushed can see if there is one for its type |
 | the event loop's `default_exception_handler` | asyncio logged an error itself because nobody awaited its task |
 | `multiprocessing`'s `start()`, `subprocess.Popen` | the program started another process |
 | a `multiprocessing` process's `exitcode`, and the function that packs an error to send it to another process | whether anybody looked how a process ended, and where the error goes |
 
 They are found by their code object, so a function of yours with the same name isn't mistaken for one,
 and if a library changes, the worst case is that its handlers are judged by their source alone.
+
+Which types of errors [a library knows by itself](report.md#errors-that-a-library-expects) needs no hook: that is
+in its modules, which are still loaded when the report is made.
 
 ## Other processes
 

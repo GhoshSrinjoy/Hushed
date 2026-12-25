@@ -129,6 +129,16 @@ pytest --hushed-fail --hushed-baseline hushed-baseline.json         # in CI
 A handler that is meant to hide its error can say so with a `# hushed: ignore` comment. Both are described
 in [Accepting errors you know about](report.md#accepting-errors-you-know-about).
 
+## Tests of a web app
+
+`raise HTTPException(404)` and `abort(404)` are answers, not swallowed errors: the framework
+[expects them](report.md#errors-that-a-library-expects).
+
+`TestClient(app, raise_server_exceptions=False)`, in FastAPI and Starlette, turns an error that your app didn't
+handle into a response with status 500 and says nothing else about it. A server would log such an error, but in a
+test nothing does, so it's in the report as `kept as the result of a task; nothing read it`. If your tests cause
+some of these on purpose, accept them with a [baseline](#fail-the-build-on-new-ones).
+
 ## What is watched
 
 - Your code and your tests: everything under pytest's `rootdir`, except installed packages.

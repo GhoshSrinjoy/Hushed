@@ -139,8 +139,8 @@ result nobody read, and the cause of another error that
 
 A handler for a specific type (`except KeyError:`, `except FileNotFoundError: return None`) expected
 that error, so it counts as caught on purpose, whatever it does (unless you ask for `--strict`). So do
-errors that are logged with their traceback. An error that is raised again isn't lost, so it isn't listed.
-Handlers inside libraries are judged by the same rules. The
+errors that are logged with their traceback, and those that a web framework expects, like
+`raise HTTPException(404)`. An error that is raised again isn't lost, so it isn't listed. The
 [full rules](https://github.com/GhoshSrinjoy/Hushed/blob/main/docs/report.md#when-an-error-counts-as-swallowed)
 are in the docs.
 

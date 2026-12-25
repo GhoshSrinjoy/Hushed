@@ -414,7 +414,7 @@ impl Monitor {
                 let found = st
                     .pending
                     .get(key)
-                    .and_then(|p| Some((p.outcome()?, p.logged, p.test.clone())));
+                    .and_then(|p| Some((p.outcome()?, p.logged, p.is_expected(), p.test.clone())));
                 news |= found.is_some_and(|found| st.news.insert(found));
             }
         }

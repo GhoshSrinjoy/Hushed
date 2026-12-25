@@ -6,6 +6,7 @@ mod auto;
 mod baseline;
 mod children;
 mod cli;
+mod expected;
 mod hooks;
 mod judge;
 mod monitor;

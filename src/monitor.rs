@@ -9,16 +9,19 @@ mod groups;
 pub mod workers;
 
 use crate::children;
+use crate::expected::{self, Modules};
 use crate::hooks::{self, Hook};
 use crate::paths::{self, Roots};
 use crate::records::{Arrived, Caught, Place, Ran, Records, Started, Stop, Unwatched};
 use groups::{addresses_in, is_group, is_made_by_python, led_to, members, MadeOf, Member};
 use indexmap::IndexSet;
-use pyo3::exceptions::{PyBaseException, PyGeneratorExit, PyStopAsyncIteration, PyStopIteration, PySystemExit};
+use pyo3::exceptions::{
+    PyBaseException, PyBaseExceptionGroup, PyGeneratorExit, PyStopAsyncIteration, PyStopIteration, PySystemExit,
+};
 use pyo3::ffi;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyTuple, PyWeakrefReference};
+use pyo3::types::{PyTuple, PyType, PyWeakrefReference};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
@@ -39,8 +42,8 @@ const ELSEWHERE: u32 = u32::MAX;
 /// (exception class, where it was raised, what stopped it and where, the class that was caught there, and for a
 /// group the number of its members' classes)
 type SwallowKey = (Key, At, Stop, At, Key, usize);
-/// What a child process writes down at once: that, if it was logged, and in which test it was.
-type News = (SwallowKey, bool, Option<Arc<str>>);
+/// What a child process writes down at once: that, if it was logged, if it was expected, and in which test it was.
+type News = (SwallowKey, bool, bool, Option<Arc<str>>);
 /// In `co_flags`: a function, and one that is an `async def`.
 const CO_OPTIMIZED: u32 = 0x1;
 const CO_COROUTINE: u32 = 0x80;
@@ -71,6 +74,23 @@ struct Settled {
     tally: Tally,
 }
 
+impl Settled {
+    /// Is this true for all the errors that its handler got: this one or those in this group, and what a library
+    /// made of it?
+    fn all<'py>(&self, py: Python<'py>, is_true: impl Fn(&Bound<'py, PyAny>) -> bool) -> bool {
+        let is_group = |class: &Bound<'py, PyAny>| {
+            let class = class.cast::<PyType>();
+            class.is_ok_and(|class| class.is_subclass_of::<PyBaseExceptionGroup>().unwrap_or(false))
+        };
+        let classes = self.members.iter().chain([&self.exc_type, &self.caught_type]);
+        let mut errors = classes
+            .map(|class| class.bind(py))
+            .filter(|class| !is_group(class))
+            .peekable();
+        errors.peek().is_some() && errors.all(is_true)
+    }
+}
+
 /// The place an `At` stands for.
 enum Spot {
     Here(Py<PyAny>, u32),
@@ -83,6 +103,7 @@ struct Tally {
     count: u64,
     message: String, // of the first one
     logged: bool,
+    expected: bool,
     tests: FxHashMap<Arc<str>, u64>, // -> when it was first raised there
 }
 
@@ -108,11 +129,12 @@ struct Code {
 #[derive(Clone, Copy)]
 enum Fate {
     Flying(Flight), // on its way up
-    /// In a handler, as itself or as the error a library made of it. Or `replaced`: that handler raised another
-    /// exception, which has lost this one since then.
+    /// In a handler, as itself or as the error a library made of it. `expected`: the program registered a function
+    /// for its type there. Or `replaced`: that handler raised another exception, which has lost this one since then.
     Caught {
         at: At,
         as_type: Key,
+        expected: bool,
         replaced: bool,
     },
     Carried,            // inside another exception, which took it out of its handler
@@ -132,6 +154,7 @@ struct Pending {
     exc_type: Key,
     origin: Key,   // code of the innermost traceback frame: tells reused addresses apart
     newest: usize, // address of its newest traceback entry: the next one refers to it
+    oldest: usize, // of a group: the address of the entry where it was raised
     moved: u64,    // the seq that came last when it got that one
     sent: Option<Py<PyWeakrefReference>>, // for one from another process, its traceback there tells them apart
     raised: At,
@@ -160,6 +183,10 @@ impl Pending {
         !self.made_of.is_empty()
     }
 
+    fn is_expected(&self) -> bool {
+        matches!(self.fate, Fate::Caught { expected: true, .. })
+    }
+
     /// What becomes of the exceptions that led to this one: they are inside it, but one that the
     /// user's code never saw doesn't count. Then they are where it is.
     fn hands_on(&self) -> Fate {
@@ -177,6 +204,7 @@ impl Pending {
                 at,
                 as_type,
                 replaced: false,
+                ..
             } => (Stop::Handler, at, as_type),
             Fate::Caught { at, as_type, .. } => (Stop::Replaced, at, as_type),
             Fate::Flying(Flight { at, coroutine: true }) => (Stop::Task, at, self.exc_type),
@@ -198,10 +226,12 @@ impl Pending {
             count: 0,
             message: String::new(),
             logged: false,
+            expected: false,
             tests: FxHashMap::default(),
         });
         tally.count += 1;
         tally.logged |= logged;
+        tally.expected |= self.is_expected();
         if self.seq < tally.first {
             tally.first = self.seq; // they are counted in any order
             tally.message = self.message.clone().unwrap_or_default();
@@ -345,6 +375,7 @@ impl State {
                 p.fate = Fate::Caught {
                     at,
                     as_type,
+                    expected: false,
                     replaced: true,
                 };
             }
@@ -430,14 +461,18 @@ fn next_entry<'py>(tb: &Bound<'py, PyAny>) -> Option<Bound<'py, PyAny>> {
     next.filter(|next| !next.is_none())
 }
 
-fn innermost_code<'py>(tb: &Bound<'py, PyAny>) -> Option<Bound<'py, PyAny>> {
-    let py = tb.py();
+/// The entry for the function that raised it.
+fn oldest_entry<'py>(tb: &Bound<'py, PyAny>) -> Bound<'py, PyAny> {
     let mut tb = tb.clone();
     while let Some(next) = next_entry(&tb) {
         tb = next;
     }
-    let frame = tb.getattr(intern!(py, "tb_frame")).ok()?;
-    frame.getattr(intern!(py, "f_code")).ok()
+    tb
+}
+
+fn innermost_code<'py>(tb: &Bound<'py, PyAny>) -> Option<Bound<'py, PyAny>> {
+    let frame = oldest_entry(tb).getattr(intern!(tb.py(), "tb_frame")).ok()?;
+    frame.getattr(intern!(tb.py(), "f_code")).ok()
 }
 
 /// This code object and all those in it.
@@ -613,7 +648,7 @@ impl Monitor {
         let (key, tb) = (address(exc), traceback(exc));
         let group = is_group(exc);
         if group {
-            let found = self.find_group(exc, tb.as_ref().map_or(0, address), gather);
+            let found = self.find_group(exc, tb.as_ref(), gather);
             if found.is_some() {
                 return found;
             }
@@ -664,8 +699,7 @@ impl Monitor {
         let key = address(exc);
         let is_part = is_group && {
             let before = traceback(exc).as_ref().and_then(next_entry);
-            let before = before.as_ref().map_or(0, address);
-            self.find_group(exc, before, true).is_some()
+            self.find_group(exc, before.as_ref(), true).is_some()
         };
         let look = |p: &Pending| (p.origin, p.newest, matches!(p.fate, Fate::Flying(_)), p.sent.is_some());
         let Some((origin, newest, flying, was_sent)) = self.state().pending.get(&key).map(look) else {
@@ -690,6 +724,10 @@ impl Monitor {
             (flying && has_grown) || (next.is_some() && same_origin())
         };
         let new_origin = is_new.then(innermost).flatten();
+        let oldest = tb
+            .as_ref()
+            .filter(|_| is_group)
+            .map_or(0, |tb| address(&oldest_entry(tb)));
         let mut st = self.state();
         if !same {
             st.settle(key);
@@ -699,7 +737,7 @@ impl Monitor {
         st.seq += 1;
         let now = st.seq;
         if let Some(p) = st.pending.get_mut(&key) {
-            (p.newest, p.moved) = (tb.as_ref().map_or(0, address), now);
+            (p.newest, p.oldest, p.moved) = (tb.as_ref().map_or(0, address), oldest, now);
             p.origin = new_origin.unwrap_or(p.origin);
         }
         true
@@ -762,6 +800,10 @@ impl Monitor {
             exc_type,
             origin: origin.as_ref().map_or(flight.at.0, |c| st.keep(c)),
             newest: tb.as_ref().map_or(0, address),
+            oldest: tb
+                .as_ref()
+                .filter(|_| is_group)
+                .map_or(0, |tb| address(&oldest_entry(tb))),
             moved: 0,
             sent,
             raised,
@@ -815,6 +857,7 @@ impl Monitor {
             exc_type,
             origin: 0,
             newest: 0,
+            oldest: 0,
             moved: 0,
             sent: Some(traceback),
             raised,
@@ -1079,6 +1122,20 @@ impl Monitor {
                     self.state().checked.insert(id);
                 }
             }
+            Hook::Lookup => {
+                if let Some(exc) = expected::registered(&frame.getattr("f_code")?, &args)? {
+                    let Some((key, _)) = self.find(&exc, false) else {
+                        return Ok(());
+                    };
+                    if let Some(p) = self.state().pending.get_mut(&key) {
+                        if let Fate::Caught { expected, .. } = &mut p.fate {
+                            *expected = true;
+                        }
+                    }
+                    self.hand_on(py, key);
+                    self.write_news(py, &[key]);
+                }
+            }
             Hook::Sends | Hook::Ends => {}
             Hook::Subprocess => {
                 if let Some(command) = children::unwatched_python(&args, &self.roots)? {
@@ -1247,36 +1304,49 @@ impl Monitor {
             }
         }
         for (what, at, count) in unwatched {
-            let started = lines.place(py, at)?;
+            let started = lines.place(py, &at)?;
             records.unwatched.push(Unwatched { what, count, started });
         }
         for (id, what, at) in started {
             let process = Unwatched {
                 what: what.to_owned(),
                 count: 1,
-                started: lines.place(py, at)?,
+                started: lines.place(py, &at)?,
             };
             records.started.push(Started { id, process });
         }
         for (exc_type, raised, caught, count) in arrived {
             records.arrived.push(Arrived {
                 exc_type: exc_type.bind(py).getattr("__name__")?.extract()?,
-                raised: lines.place(py, raised)?,
-                caught: lines.place(py, caught)?,
+                raised: lines.place(py, &raised)?,
+                caught: lines.place(py, &caught)?,
                 count,
             });
         }
+        let mut modules = None;
         for s in settled {
             let mut tests: Vec<_> = s.tally.tests.iter().collect();
             tests.sort_by_key(|(_, first)| **first);
             let is_with = s.stop.is_handler() && lines.is_with(py, &s.caught);
-            let caught = lines.place(py, s.caught)?;
+            // or it was being handled when its task was cancelled
+            let cancelled = is_cancelled(s.caught_type.bind(py)) || s.all(py, is_cancelled);
+            let caught = lines.place(py, &s.caught)?;
             let bases = names(s.caught_type.bind(py))?;
             let mut members: Vec<_> = s.members.iter().map(|c| names(c.bind(py))).collect::<PyResult<_>>()?;
             members.sort();
-            if s.stop != Stop::Handler && bases.iter().any(|b| b == "CancelledError") {
-                continue; // that is how a task is cancelled
+            if cancelled && s.stop != Stop::Handler {
+                continue;
             }
+            let source = source_file(py, &caught.file);
+            let library = source
+                .as_deref()
+                .filter(|_| s.stop.is_handler() && !self.roots.is_mine(&caught.file));
+            let expected = cancelled
+                || s.tally.expected
+                || library.is_some_and(|file| {
+                    let modules = modules.get_or_insert_with(|| Modules::new(py));
+                    s.all(py, |class| modules.expect(file, class, &self.roots))
+                });
             records.caught.push(Caught {
                 exc_type: s.exc_type.bind(py).getattr("__name__")?.extract()?,
                 bases,
@@ -1284,9 +1354,10 @@ impl Monitor {
                 message: s.tally.message,
                 count: s.tally.count,
                 logged: s.tally.logged,
-                raised: lines.place(py, s.raised)?,
+                expected,
+                raised: lines.place(py, &s.raised)?,
                 stop: if is_with { Stop::With } else { s.stop },
-                source: source_file(py, &caught.file),
+                source,
                 caught,
                 tests: tests.into_iter().map(|(name, _)| name.to_string()).collect(),
             });
@@ -1448,6 +1519,7 @@ impl Monitor {
             p.fate = Fate::Caught {
                 at,
                 as_type,
+                expected: false,
                 replaced: false,
             };
             (p.caught, p.taken_by) = (Some((at, as_type)), None);
@@ -1524,12 +1596,12 @@ impl Lines {
         *known.or_insert_with(|| look().unwrap_or(false))
     }
 
-    fn place(&mut self, py: Python<'_>, spot: Spot) -> PyResult<Place> {
+    fn place(&mut self, py: Python<'_>, spot: &Spot) -> PyResult<Place> {
         let (code, offset) = match spot {
-            Spot::Here(code, offset) => (code.into_bound(py), offset),
-            Spot::Elsewhere(place) => return Ok(place),
+            Spot::Here(code, offset) => (code.bind(py), *offset),
+            Spot::Elsewhere(place) => return Ok(place.clone()),
         };
-        let mut place = self.function(&code)?.clone();
+        let mut place = self.function(code)?.clone();
         let table = match self.tables.entry(code.as_ptr() as Key) {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => {
@@ -1555,6 +1627,13 @@ fn names(class: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
     let classes = class.getattr("__mro__")?.try_iter()?;
     let names = classes.filter_map(|c| c.ok()?.getattr("__name__").ok()?.extract().ok());
     Ok(names.collect())
+}
+
+/// Is this how a task is cancelled? The second one is Trio's.
+fn is_cancelled(class: &Bound<'_, PyAny>) -> bool {
+    let names = names(class).unwrap_or_default();
+    let is = |name: &str| names.iter().any(|n| n == name);
+    is("CancelledError") || is("Cancelled") && !is("Exception")
 }
 
 /// (co_filename, co_qualname, co_firstlineno)
