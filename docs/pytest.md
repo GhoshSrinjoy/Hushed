@@ -103,7 +103,7 @@ An error that happened outside a test, for example while pytest imported your co
 | `--hushed-strict` | Also count errors that a handler for a specific type silently ignored ([more](report.md#strict)). |
 | `--hushed-all` | Also list the errors that were caught on purpose. |
 | `--hushed-baseline FILE` | Accept the errors listed in `FILE`, so only new ones count. |
-| `--hushed-write-baseline FILE` | List the errors swallowed in this run in `FILE`. |
+| `--hushed-write-baseline FILE` | List the errors that this run reports in `FILE`. |
 | `--hushed-json FILE` | Also write the report to `FILE` as JSON ([format](report.md#json-format)); each error has a list of its `tests`. |
 | `--hushed-include DIR` | Also watch the code in `DIR`, wherever it is. Repeat it for more folders. |
 

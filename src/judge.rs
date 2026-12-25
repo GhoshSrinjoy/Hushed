@@ -5,6 +5,7 @@ use crate::paths::{self, Roots};
 use crate::records::{Caught, Place, Records, Stop};
 use crate::source::{self, Handler, Parsed, Site};
 use indexmap::IndexSet;
+use pyo3::Python;
 use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -82,6 +83,17 @@ impl Swallowed {
         let returned = matches!(self.kind, "gather" | "future" | "callback");
         returned && !self.hidden && !self.logged && self.accepted.is_none()
     }
+
+    /// The user's code caught it, but there is no source to say how: the code was generated, or its file
+    /// is gone or has changed.
+    pub fn is_unclear(&self) -> bool {
+        self.kind == "unknown" && !self.logged && self.accepted.is_none()
+    }
+
+    /// Does the report list it without `--all`? Otherwise it was accepted or caught on purpose.
+    pub fn is_listed(&self) -> bool {
+        self.hidden || self.in_results() || self.is_unclear()
+    }
 }
 
 impl RunResult {
@@ -115,14 +127,16 @@ pub struct Rules {
 }
 
 pub struct Judge<'r> {
+    py: Python<'r>,
     roots: &'r Roots,
     rules: &'r Rules,
     parsed: HashMap<String, Option<Parsed>>,
 }
 
 impl<'r> Judge<'r> {
-    pub fn new(roots: &'r Roots, rules: &'r Rules) -> Self {
+    pub fn new(py: Python<'r>, roots: &'r Roots, rules: &'r Rules) -> Self {
         Judge {
+            py,
             roots,
             rules,
             parsed: HashMap::new(),
@@ -132,7 +146,14 @@ impl<'r> Judge<'r> {
     /// Fill `result` with what was recorded. "Never ran" covers the program's own `entry` file, or
     /// every watched file with `all`: a big program rarely runs all its code.
     pub fn fill(&mut self, result: &mut RunResult, records: &Records, entry: Option<&str>, all: bool) {
-        for c in records.caught.iter().filter(|c| !is_passed_on(c) && !only_ends_it(c)) {
+        let caught = records.caught.iter().filter(|c| !is_passed_on(c) && !only_ends_it(c));
+        let caught = caught.map(|c| self.at_its_clause(c.clone())).collect();
+        let mut together = Records::default(); // some that differed end up in the same clause
+        together.merge(Records {
+            caught,
+            ..Records::default()
+        });
+        for c in &together.caught {
             let mut swallowed = self.swallowed(c);
             swallowed.tests = result.suite.then(|| c.tests.clone());
             result.swallowed.push(swallowed);
@@ -235,6 +256,34 @@ impl<'r> Judge<'r> {
             .sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
     }
 
+    /// `except*` hands every error in a group to the clause for its type. When there are several of them,
+    /// the group is listed with the one that did the least about its errors.
+    fn at_its_clause(&mut self, mut c: Caught) -> Caught {
+        let members = std::mem::take(&mut c.members);
+        let strict = self.rules.strict && self.roots.is_mine(&c.caught.file);
+        let source = c
+            .source
+            .as_ref()
+            .filter(|_| matches!(c.stop, Stop::Handler | Stop::Replaced) && !members.is_empty());
+        let Some(parsed) = source.and_then(|path| self.parsed(path, strict)) else {
+            return c;
+        };
+        let clauses = members.into_iter().filter_map(|member| {
+            let bases: Vec<String> = c.bases.iter().cloned().chain(member).collect();
+            let names = bases.iter().map(String::as_str).collect();
+            let Site::Except(h) = parsed.catch_site(c.caught.line, false, &names) else {
+                return None;
+            };
+            let accepted = source::accepts(&h.accepts, &names);
+            let rank = (h.loses(strict) && !accepted, h.loses(strict), Reverse(h.line));
+            h.clause.starts_with("except*").then_some((rank, bases))
+        });
+        if let Some(((.., Reverse(line)), bases)) = clauses.max_by_key(|(rank, _)| *rank) {
+            (c.caught.line, c.bases) = (line, bases);
+        }
+        c
+    }
+
     fn swallowed(&mut self, c: &Caught) -> Swallowed {
         let raised = self.location(&c.raised);
         let mut caught = self.location(&c.caught);
@@ -255,11 +304,7 @@ impl<'r> Judge<'r> {
             _ if c.stop == Stop::ExitCode => ("process", false, None),
             Some(Site::Finally) => ("finally", true, None),
             Some(Site::With { suppress }) => ("with", strict && suppress, None),
-            Some(Site::Except(h)) => (
-                "except",
-                h.swallows(strict) || (h.verdict == "reraised" && h.broad),
-                Some(h.clone()),
-            ),
+            Some(Site::Except(h)) => ("except", h.loses(strict), Some(h.clone())),
             _ => ("unknown", false, None),
         };
         let kind = if mine || !c.stop.is_handler() {
@@ -283,7 +328,7 @@ impl<'r> Judge<'r> {
             exc_type: c.exc_type.clone(),
             message: c.message.clone(),
             count: c.count,
-            reason: reason(kind, site, handler.as_ref(), logged),
+            reason: reason(kind, site, handler.as_ref(), logged, c.stop == Stop::Replaced),
             raised,
             caught,
             kind,
@@ -293,7 +338,7 @@ impl<'r> Judge<'r> {
             handler,
             tests: None,
         };
-        if hidden || swallowed.in_results() {
+        if swallowed.is_listed() {
             let baseline = self.rules.baseline.as_ref();
             swallowed.accepted = if mine && ignored {
                 Some("comment")
@@ -314,10 +359,8 @@ impl<'r> Judge<'r> {
     }
 
     fn parsed(&mut self, file: &str, strict: bool) -> Option<&Parsed> {
-        self.parsed
-            .entry(file.to_owned())
-            .or_insert_with(|| source::parse(file, strict).ok())
-            .as_ref()
+        let read = || source::parse(file, &source::read(self.py, file)?, strict).ok();
+        self.parsed.entry(file.to_owned()).or_insert_with(read).as_ref()
     }
 }
 
@@ -352,10 +395,14 @@ fn library_kind(place: &Place) -> &'static str {
 }
 
 /// Why the error counts as swallowed or not. `site` is what caught it, read from the source;
-/// `logged` is what was seen to happen, by whatever function the handler called.
-fn reason(kind: &str, site: &str, handler: Option<&Handler>, logged: bool) -> String {
+/// `logged` is what was seen to happen, by whatever function the handler called. For `replaced` see
+/// `Stop::Replaced`.
+fn reason(kind: &str, site: &str, handler: Option<&Handler>, logged: bool, replaced: bool) -> String {
+    const LOST: &str = "it was lost when that one was raised again";
     let judged = match (site, handler) {
         ("except", Some(h)) if logged => format!("`{}` {}", h.clause, source::verdict_text("logged")),
+        ("except", Some(h)) if replaced => format!("`{}` raised another error without `from`; {LOST}", h.clause),
+        ("finally", _) if replaced => format!("a `finally` block raised another error; {LOST}"),
         ("except", Some(h)) if h.verdict == "reraised" => format!("`{}` did not reach its `raise` this time", h.clause),
         ("except", Some(h)) => format!("`{}` {}", h.clause, source::verdict_text(h.verdict)),
         ("with", _) => "suppressed by a `with` block".into(),

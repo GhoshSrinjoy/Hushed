@@ -222,6 +222,7 @@ fn errors(out: &mut Out, result: &RunResult, show_all: bool, names: &Names) {
     let (hidden, visible): (Vec<&Swallowed>, Vec<&Swallowed>) = result.swallowed.iter().partition(|s| s.hidden);
     let (accepted, handled): (Vec<&Swallowed>, Vec<&Swallowed>) = visible.iter().partition(|s| s.accepted.is_some());
     let (in_results, handled): (Vec<&Swallowed>, Vec<&Swallowed>) = handled.iter().partition(|s| s.in_results());
+    let (unclear, handled): (Vec<&Swallowed>, Vec<&Swallowed>) = handled.iter().partition(|s| s.is_unclear());
     let looked_fine = match (result.status, result.exit_code) {
         ("ok" | "exit", 0) if result.suite => " (the tests passed)",
         ("ok" | "exit", 0) => " (the run looked fine)",
@@ -239,6 +240,7 @@ fn errors(out: &mut Out, result: &RunResult, show_all: bool, names: &Names) {
             n => format!(" in {n} processes"),
         };
         let sure = in_results.is_empty()
+            && unclear.is_empty()
             && result.not_watched.is_empty()
             && result.lost_workers == 0
             && !result.files.is_empty()
@@ -266,6 +268,21 @@ fn errors(out: &mut Out, result: &RunResult, show_all: bool, names: &Names) {
             "bold yellow",
         )]);
         for s in &in_results {
+            swallowed(out, s);
+        }
+    }
+    if !unclear.is_empty() {
+        let whose = if unclear.len() == 1 {
+            "its handler"
+        } else {
+            "their handlers"
+        };
+        let count = how_many(&unclear, "caught");
+        out.line(vec![seg(
+            format!("! {count}, and the source of {whose} can't be read"),
+            "bold yellow",
+        )]);
+        for s in &unclear {
             swallowed(out, s);
         }
     }
@@ -631,13 +648,15 @@ pub fn run_json(result: &RunResult) -> Value {
     let hidden = total(|s| s.hidden);
     let accepted = total(|s| s.accepted.is_some());
     let in_results = total(Swallowed::in_results);
-    let on_purpose = total(|s| !s.hidden && s.accepted.is_none() && !s.in_results());
+    let unclear = total(Swallowed::is_unclear);
+    let on_purpose = total(|s| !s.is_listed() && s.accepted.is_none());
     if let Value::Object(map) = &mut run {
         map.insert(
             "summary".into(),
             json!({
                 "hidden_errors": hidden,
                 "returned_as_results": in_results,
+                "unclear": unclear,
                 "accepted": accepted,
                 "caught_on_purpose": on_purpose,
             }),

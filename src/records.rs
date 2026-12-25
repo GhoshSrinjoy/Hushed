@@ -20,6 +20,9 @@ pub enum Stop {
     Handler,
     /// The end of a `with` block.
     With,
+    /// A handler that raised another error. That one showed what it came from, until it was raised again in the
+    /// handler of a third one.
+    Replaced,
     /// The end of its asyncio task. `caught` is the last line it passed there.
     Task,
     /// `gather(return_exceptions=True)`, which returned it as a result. `caught` is that call.
@@ -35,7 +38,7 @@ pub enum Stop {
 impl Stop {
     /// Was it the code at `caught`? Otherwise that is only where the program was.
     pub fn is_handler(self) -> bool {
-        matches!(self, Self::Handler | Self::With)
+        matches!(self, Self::Handler | Self::With | Self::Replaced)
     }
 }
 
@@ -44,6 +47,8 @@ impl Stop {
 pub struct Caught {
     pub exc_type: String,
     pub bases: Vec<String>, // all classes of what was caught: this error, or what a library made of it
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<Vec<String>>, // the same for the errors in a group, once for each class
     pub message: String,    // of the first one
     pub count: u64,
     pub logged: bool, // was its traceback logged or printed (at least once)?
@@ -112,7 +117,10 @@ impl Records {
     /// Add what another process recorded, or more of the same one: what happened at the same places
     /// counts together.
     pub fn merge(&mut self, more: Records) {
-        let key = |c: &Caught| (c.exc_type.clone(), c.raised.clone(), c.stop, c.caught.clone());
+        let key = |c: &Caught| {
+            let what = (c.exc_type.clone(), c.members.clone());
+            (what, c.raised.clone(), c.stop, c.caught.clone())
+        };
         join(&mut self.caught, more.caught, key, |a, b| {
             a.count += b.count;
             a.logged |= b.logged;

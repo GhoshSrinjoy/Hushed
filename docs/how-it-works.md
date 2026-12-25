@@ -29,14 +29,20 @@ Keeping a reference to an exception would keep its traceback alive, and with it 
 local variable along the way. Files would stay open longer, objects would be freed later, and the
 program could behave differently. hushed follows each exception by its address only. It tells a
 new exception at a reused address apart from the original by checking where that exception's
-traceback starts.
+traceback starts. One that was only made and never raised, for example for an `ExceptionGroup`, has no
+traceback, so it isn't taken for an earlier one either.
 
 An error raised while another one is being handled carries that one along (`__context__`,
 `__cause__`), so the first one isn't lost: it shows up in the traceback of the second. That only
 holds once the second error leaves the handler. If it is caught inside, like the `KeyError` in
 `except Exception: try: notify() except KeyError: pass`, the first error is still swallowed. And if the
 handler of the second one raises the first one again (`raise e`), it's the second that shows up in the
-traceback of the first.
+traceback of the first. It takes the place of what was there before, which can be
+[lost](report.md#lost-behind-another-error) that way.
+
+`except*`, `split()` and `contextlib.suppress` make new groups out of a group, and no event says so. hushed
+recognises such a part by the traceback that it shares with the whole, and keeps track of which part has
+which error: the one that was raised again, logged or left in a handler.
 
 ## Library functions it recognises
 
@@ -79,6 +85,10 @@ Python's stable ABI. That covers the event hooks, the source analyzer (the tree-
 grammar), the report and the command line. The Python package is a short launcher that checks the
 interpreter version and calls it.
 
+The one module serves every later Python too, so your source can have syntax that the grammar doesn't know yet.
+It skips those lines and reads the rest. Only if it can't read a handler that caught an error, the report says
+that it [can't tell](report.md#reading-hushed-run) what became of that one.
+
 Per-call hooks are switched off for each code location outside your project after its first event.
 After that, library code costs nothing on calls and returns. Only exception events still arrive
 from it, and those are rare.
@@ -111,6 +121,7 @@ takes 2 ms.
   `os._exit()` or is killed, no report is printed, because `atexit` handlers don't run.
 - An error caught inside C code (for example `hasattr()`, or `getattr()` with a default) never
   reaches a Python handler, so hushed can't see it.
+- Code that has no file, as in `exec("...")` or `python -c "..."`, isn't watched.
 - hushed uses `sys.monitoring` tool id 3, or 4 if 3 is taken. If something else in the process
   uses both, `hushed run` stops with an error, and `import hushed` prints a warning and lets the
   program run unwatched.

@@ -181,7 +181,7 @@ class PytestTests(unittest.TestCase):
     def test_baseline(self):
         code, out, _ = self.pytest("--hushed-write-baseline", "known.json", "--hushed-fail")
         self.assertEqual(code, 0, out)
-        self.assertIn("wrote 3 swallowed errors to ", out)
+        self.assertIn("wrote 3 errors to ", out)
         options = "--hushed-baseline", "known.json", "--hushed-fail"
         code, _, text = self.pytest(*options)
         self.assertEqual(code, 0)

@@ -19,6 +19,18 @@ pub fn absolute(path: &str) -> String {
         .unwrap_or_else(|_| path.to_owned())
 }
 
+/// Can this be a file that the program named relative to the folder it was in, as in `compile(text, "config.py",
+/// "exec")`? Code can also have a name that isn't one: `<string>`.
+pub fn is_relative(name: &str) -> bool {
+    !name.starts_with('<') && Path::new(name).is_relative()
+}
+
+/// The path of such a file, or of a module in such a zip file, if it is there.
+pub fn find(name: &str) -> Option<String> {
+    let is_there = is_relative(name) && Path::new(name).ancestors().any(Path::is_file);
+    is_there.then(|| absolute(name))
+}
+
 /// `path` with all links followed. On Windows Python doesn't follow them, so there it's `None`.
 fn real(path: &str) -> Option<String> {
     let real = cfg!(unix).then(|| std::fs::canonicalize(path).ok())??;

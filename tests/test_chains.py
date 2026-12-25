@@ -169,6 +169,88 @@ class ChainTests(unittest.TestCase):
         self.assertEqual({(s["type"], s["caught"]["function"], s["hidden"]) for s in got["swallowed"]},
                          {("ValueError", "handles_it", False), ("ValueError", "drops_it", True)})
 
+    def test_what_led_to_an_error_is_lost_when_it_is_raised_again_in_another_handler(self):
+        """Python then shows the other error as the one that was being handled, in place of what was there."""
+        got = report("""\
+            import logging
+
+            def load():
+                raise FileNotFoundError("settings.json")
+
+            def broad():
+                try:
+                    load()
+                except Exception:
+                    raise RuntimeError("no settings")
+
+            def its_type():
+                try:
+                    load()
+                except FileNotFoundError:
+                    raise RuntimeError("no settings")
+
+            def in_the_end():
+                try:
+                    load()
+                finally:
+                    raise RuntimeError("no settings")
+
+            def names_the_cause():
+                try:
+                    load()
+                except Exception as e:
+                    raise RuntimeError("no settings") from e
+
+            def hides_it():
+                try:
+                    load()
+                except Exception:
+                    raise RuntimeError("no settings") from None
+
+            def start(settings):
+                try:
+                    settings()
+                except Exception as first:
+                    try:
+                        raise TimeoutError("no server either")
+                    except Exception:
+                        raise first
+
+            for settings in broad, its_type, in_the_end, names_the_cause, hides_it:
+                try:
+                    start(settings)
+                except Exception:
+                    logging.exception("could not start")
+            """)
+        self.assertEqual(hidden(got), {("broad", "FileNotFoundError"): 1, ("in_the_end", "FileNotFoundError"): 1})
+        lost = "raised another error{}; it was lost when that one was raised again"
+        reasons = {s["caught"]["function"]: s["reason"] for s in got["swallowed"] if s["type"] == "FileNotFoundError"}
+        self.assertEqual(reasons, {
+            "broad": "`except Exception` " + lost.format(" without `from`"),
+            "its_type": "`except FileNotFoundError` " + lost.format(" without `from`"),
+            "in_the_end": "a `finally` block " + lost.format("")})
+
+    def test_clean_ups_that_fail_too(self):
+        """`ExitStack` raises an error again while it handles others, and puts back what led to it."""
+        self.assertEqual(hidden(report("""\
+            import contextlib
+            import logging
+
+            def close(name):
+                raise OSError(f"can't close the {name}")
+
+            def work():
+                with contextlib.ExitStack() as stack:
+                    stack.callback(close, "file")
+                    stack.callback(close, "socket")
+                    raise ValueError("the work failed")
+
+            try:
+                work()
+            except Exception:
+                logging.exception("failed")     # shows all three
+            """)), {})
+
     def test_raised_again_with_another_traceback(self):
         got = report("""\
             def fail():

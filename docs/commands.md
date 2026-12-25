@@ -30,7 +30,7 @@ hushed run --all job.py --verbose     # --all is for hushed, --verbose is for jo
 | `--fail-on-swallowed` | Exit with code 3 if the script succeeded but errors were swallowed. Meant for CI. |
 | `--strict` | Also count errors that a handler for a specific type silently ignored, or that it got as a result, for example from `gather()` ([more](report.md#strict)). |
 | `--baseline FILE` | Accept the errors listed in `FILE`, so only new ones count as swallowed ([more](report.md#accepting-errors-you-know-about)). |
-| `--write-baseline FILE` | List the errors swallowed in this run in `FILE`, to use with `--baseline`. The exit code is the script's own. |
+| `--write-baseline FILE` | List the errors that this run reports in `FILE`, to use with `--baseline`. The exit code is the script's own. |
 | `--json FILE` | Also write the full report to `FILE` as JSON ([format](report.md#json-format)). |
 | `--include DIR` | Also watch the code in `DIR`, wherever it is. Repeat it for more folders. |
 | `--top N` | How many functions the timing table shows (default 10). |
@@ -48,9 +48,12 @@ The standard library and installed packages (anything in `site-packages` or `dis
 watched, unless `--include` names a folder inside them. An error raised inside a library still shows up
 if it reaches your code: hushed then reports the line in your code that called the library.
 
+A zip file with Python code in it is watched like a folder. Code that has no file at all, as in
+`exec("...")` or `python -c "..."`, isn't watched.
+
 When nothing was swallowed, the report says how many files it watched: `✓ no swallowed errors  (3 files
-watched)`, or `(3 files watched in 5 processes)`. If that's fewer files than you expect, your code is somewhere else, for example in `site-packages`
-because the program is installed. Name its folder with `--include`.
+watched)`, or `(3 files watched in 5 processes)`. If that's fewer files than you expect, your code is somewhere
+else, for example in `site-packages` because the program is installed. Name its folder with `--include`.
 
 ### Exit codes
 

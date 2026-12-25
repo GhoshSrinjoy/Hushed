@@ -9,7 +9,8 @@
 //! process. An outcome that wasn't known yet is written down at once. Counts and times follow before
 //! a result is sent and every now and then, so that writing takes only a small part of the time.
 
-use super::{address, cause, info, thread_key, At, Exception, Kind, Lines, Monitor, State, ELSEWHERE};
+use super::{address, cause, info, thread_key, with_nested};
+use super::{At, Exception, Kind, Lines, Monitor, State, ELSEWHERE};
 use crate::auto;
 use crate::hooks::Hook;
 use crate::paths::{self, Roots, BY_VALUE};
@@ -513,21 +514,14 @@ impl Monitor {
     /// Every function in the user's code that ran here, whether it was called or not: where it starts,
     /// and its last line.
     fn functions(&self, py: Python<'_>) -> PyResult<Vec<(Place, usize)>> {
-        let mut todo: Vec<Py<PyAny>> = {
+        let ran: Vec<Bound<PyAny>> = {
             let st = self.state();
             let mine = st.codes.values().filter(|code| code.kind == Kind::Mine);
-            mine.map(|code| code.object.clone_ref(py)).collect()
+            mine.map(|code| code.object.bind(py).clone()).collect()
         };
         let mut found = Vec::new();
-        while let Some(code) = todo.pop() {
-            let code = code.bind(py);
-            for constant in code.getattr("co_consts")?.try_iter()? {
-                let constant = constant?;
-                if constant.get_type().is(code.get_type()) {
-                    todo.push(constant.unbind());
-                }
-            }
-            let (file, function, line) = info(code)?;
+        for code in ran.iter().flat_map(with_nested) {
+            let (file, function, line) = info(&code)?;
             let mut last = line;
             for range in code.call_method0("co_lines")?.try_iter()? {
                 let (_, _, line): (usize, usize, Option<usize>) = range?.extract()?;

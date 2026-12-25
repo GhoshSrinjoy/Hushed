@@ -170,7 +170,7 @@ fn analyze(py: Python<'_>, args: AnalyzeArgs) -> PyResult<i32> {
     if files.is_empty() {
         return complain(py, "no Python files found");
     }
-    let reports: Vec<source::FileReport> = files.iter().map(|f| source::analyze_file(f, args.strict)).collect();
+    let reports: Vec<source::FileReport> = files.iter().map(|f| source::analyze_file(py, f, args.strict)).collect();
     report::print_analysis(py, &reports, args.verbose)?;
     if let Some(file) = &args.json {
         if let Err(e) = write_json(file, &report::analysis_json(&reports)) {
@@ -226,7 +226,7 @@ pub fn write_files(
     let baseline = Baseline::of(&result.swallowed);
     baseline.write(file)?;
     let n = baseline.len();
-    let what = if n == 1 { "swallowed error" } else { "swallowed errors" };
+    let what = if n == 1 { "error" } else { "errors" };
     Ok(Some(format!("wrote {n} {what} to {file}")))
 }
 

@@ -161,7 +161,7 @@ impl Watch {
         entry: Option<&str>,
         all: bool,
     ) -> PyResult<()> {
-        Judge::new(self.roots(), rules).fill(result, &self.records(py)?, entry, all);
+        Judge::new(py, self.roots(), rules).fill(result, &self.records(py)?, entry, all);
         Ok(())
     }
 }
@@ -382,6 +382,7 @@ fn crash_location(tb: &Bound<'_, PyAny>, roots: &Roots) -> PyResult<Option<Locat
     while !tb.is_none() {
         let code = tb.getattr("tb_frame")?.getattr("f_code")?;
         let (file, function, _) = monitor::info(&code)?;
+        let file = paths::find(&file).unwrap_or(file);
         if roots.is_mine(&file) {
             found = Some(Location {
                 file: roots.display(&file),

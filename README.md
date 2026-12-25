@@ -133,8 +133,9 @@ handler:
 - quietly returns a default
 
 Also swallowed: an error dropped by a `finally` block that returns, an error that killed a thread or a
-worker process while the rest of the program kept going, and an error in a pool task or asyncio task whose
-result nobody read.
+worker process while the rest of the program kept going, an error in a pool task or asyncio task whose
+result nobody read, and the cause of another error that
+[no traceback shows any more](https://github.com/GhoshSrinjoy/Hushed/blob/main/docs/report.md#lost-behind-another-error).
 
 A handler for a specific type (`except KeyError:`, `except FileNotFoundError: return None`) expected
 that error, so it counts as caught on purpose, whatever it does (unless you ask for `--strict`). So do

@@ -121,16 +121,16 @@ class ThreadPoolTests(unittest.TestCase):
         # a map passes only the first error on to its callback
         self.assertEqual(hidden(report), {("worker", "ValueError"): 1})
         self.assertIn("! 4 errors were returned as results, and never raised or logged\n", self.err)
-        self.assertEqual(report["summary"], {"hidden_errors": 1, "returned_as_results": 4, "accepted": 0,
-                                             "caught_on_purpose": 0})
+        self.assertEqual(report["summary"], {"hidden_errors": 1, "returned_as_results": 4, "unclear": 0,
+                                             "accepted": 0, "caught_on_purpose": 0})
         strict = hidden(self.report("asks", "asks_before_it_is_done", options=["--strict"]))
         self.assertEqual(strict, {("asks", "ValueError"): 1, ("asks_before_it_is_done", "ValueError"): 1})
 
     def test_the_program_does_something_about_it(self):
         report = self.report("reads", "asks_and_raises", "asks_and_logs", "asks_and_ignores")
         self.assertEqual(hidden(report), {})
-        self.assertEqual(report["summary"], {"hidden_errors": 0, "returned_as_results": 0, "accepted": 1,
-                                             "caught_on_purpose": 3})
+        self.assertEqual(report["summary"], {"hidden_errors": 0, "returned_as_results": 0, "unclear": 0,
+                                             "accepted": 1, "caught_on_purpose": 3})
         self.assertIn("✓ no new swallowed errors", self.err)
 
     def test_sys_exit_ends_a_thread(self):

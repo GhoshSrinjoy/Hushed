@@ -100,7 +100,7 @@ impl Suite {
         if exit_code != 0 {
             (result.status, result.exit_code) = ("exit", exit_code);
         }
-        Judge::new(self.watch.roots(), &self.rules).fill(&mut result, &records, None, false);
+        Judge::new(py, self.watch.roots(), &self.rules).fill(&mut result, &records, None, false);
         let mut lines = report::suite(&result, self.show_all, unicode);
         let written = cli::write_files(&result, self.json.as_deref(), self.new_baseline.as_deref())
             .map_err(PyValueError::new_err)?;
