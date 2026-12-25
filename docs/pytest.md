@@ -103,7 +103,7 @@ An error that happened outside a test, for example while pytest imported your co
 | `--hushed-strict` | Also count errors that a handler for a specific type silently ignored ([more](report.md#strict)). |
 | `--hushed-all` | Also list the errors that were caught on purpose. |
 | `--hushed-baseline FILE` | Accept the errors listed in `FILE`, so only new ones count. |
-| `--hushed-write-baseline FILE` | List the errors swallowed in this run in `FILE`. |
+| `--hushed-write-baseline FILE` | List the errors that this run reports in `FILE`. |
 | `--hushed-json FILE` | Also write the report to `FILE` as JSON ([format](report.md#json-format)); each error has a list of its `tests`. |
 | `--hushed-include DIR` | Also watch the code in `DIR`, wherever it is. Repeat it for more folders. |
 
@@ -129,6 +129,16 @@ pytest --hushed-fail --hushed-baseline hushed-baseline.json         # in CI
 A handler that is meant to hide its error can say so with a `# hushed: ignore` comment. Both are described
 in [Accepting errors you know about](report.md#accepting-errors-you-know-about).
 
+## Tests of a web app
+
+`raise HTTPException(404)` and `abort(404)` are answers, not swallowed errors: the framework
+[expects them](report.md#errors-that-a-library-expects).
+
+`TestClient(app, raise_server_exceptions=False)`, in FastAPI and Starlette, turns an error that your app didn't
+handle into a response with status 500 and says nothing else about it. A server would log such an error, but in a
+test nothing does, so it's in the report as `kept as the result of a task; nothing read it`. If your tests cause
+some of these on purpose, accept them with a [baseline](#fail-the-build-on-new-ones).
+
 ## What is watched
 
 - Your code and your tests: everything under pytest's `rootdir`, except installed packages.
@@ -141,6 +151,9 @@ in [Accepting errors you know about](report.md#accepting-errors-you-know-about).
 
 Failed and skipped tests and errors that a test expects (`pytest.raises`, `xfail`) aren't listed, because
 pytest reports them itself. `unittest` test cases that pytest runs are named like any other test.
+
+Errors in worker processes, such as a pool or a server that a fixture starts, are reported with the test
+that was running at the time.
 
 It works together with pytest-xdist (`-n auto`): the worker processes send what they saw to the main one,
 which prints one report. Each worker imports your code, so an error swallowed during an import counts once

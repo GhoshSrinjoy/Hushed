@@ -5,10 +5,10 @@ use crate::paths::{self, Roots};
 use crate::records::{Caught, Place, Records, Stop};
 use crate::source::{self, Handler, Parsed, Site};
 use indexmap::IndexSet;
+use pyo3::Python;
 use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Location {
@@ -26,7 +26,7 @@ pub struct Swallowed {
     pub count: u64,
     pub raised: Location,
     pub caught: Location,
-    pub kind: &'static str, // "except", "with", "finally", "thread", "task", "gather", "library" or "unknown"
+    pub kind: &'static str, // what caught it: see `swallowed` below, and docs/report.md
     pub hidden: bool,       // true: the error vanished; false: accepted, or caught on purpose and handled visibly
     pub logged: bool,       // its traceback was logged or printed, by whatever function
     pub accepted: Option<&'static str>, // what accepted an error that vanished: "comment" or "baseline"
@@ -70,16 +70,29 @@ pub struct RunResult {
     pub error_at: Option<Location>,
     pub swallowed: Vec<Swallowed>,
     pub not_watched: Vec<Unwatched>,
+    pub processes: usize, // that were watched: this one and those it started
     pub functions: Vec<FunctionStats>,
     pub never_ran: Vec<Location>,
     pub files: Vec<String>,
 }
 
 impl Swallowed {
-    /// `gather(return_exceptions=True)` returned the error as a result, and that was the last that
-    /// was seen of it. The program may have looked at it or not.
+    /// The program got the error as a value, for example from `gather(return_exceptions=True)`, and
+    /// that was the last that was seen of it. It may have looked at the error or not.
     pub fn in_results(&self) -> bool {
-        self.kind == "gather" && !self.hidden && !self.logged && self.accepted.is_none()
+        let returned = matches!(self.kind, "gather" | "future" | "callback");
+        returned && !self.hidden && !self.logged && self.accepted.is_none()
+    }
+
+    /// The user's code caught it, but there is no source to say how: the code was generated, or its file
+    /// is gone or has changed.
+    pub fn is_unclear(&self) -> bool {
+        self.kind == "unknown" && !self.logged && self.accepted.is_none()
+    }
+
+    /// Does the report list it without `--all`? Otherwise it was accepted or caught on purpose.
+    pub fn is_listed(&self) -> bool {
+        self.hidden || self.in_results() || self.is_unclear()
     }
 }
 
@@ -98,6 +111,7 @@ impl RunResult {
             error_at: None,
             swallowed: Vec::new(),
             not_watched: Vec::new(),
+            processes: 1,
             functions: Vec::new(),
             never_ran: Vec::new(),
             files: Vec::new(),
@@ -113,14 +127,16 @@ pub struct Rules {
 }
 
 pub struct Judge<'r> {
+    py: Python<'r>,
     roots: &'r Roots,
     rules: &'r Rules,
     parsed: HashMap<String, Option<Parsed>>,
 }
 
 impl<'r> Judge<'r> {
-    pub fn new(roots: &'r Roots, rules: &'r Rules) -> Self {
+    pub fn new(py: Python<'r>, roots: &'r Roots, rules: &'r Rules) -> Self {
         Judge {
+            py,
             roots,
             rules,
             parsed: HashMap::new(),
@@ -130,7 +146,14 @@ impl<'r> Judge<'r> {
     /// Fill `result` with what was recorded. "Never ran" covers the program's own `entry` file, or
     /// every watched file with `all`: a big program rarely runs all its code.
     pub fn fill(&mut self, result: &mut RunResult, records: &Records, entry: Option<&str>, all: bool) {
-        for c in records.caught.iter().filter(|c| !by_test_runner(c)) {
+        let caught = records.caught.iter().filter(|c| !is_passed_on(c) && !only_ends_it(c));
+        let caught = caught.map(|c| self.at_its_clause(c.clone())).collect();
+        let mut together = Records::default(); // some that differed end up in the same clause
+        together.merge(Records {
+            caught,
+            ..Records::default()
+        });
+        for c in &together.caught {
             let mut swallowed = self.swallowed(c);
             swallowed.tests = result.suite.then(|| c.tests.clone());
             result.swallowed.push(swallowed);
@@ -146,6 +169,7 @@ impl<'r> Judge<'r> {
                 s.caught.line,
             )
         });
+        result.processes = 1 + records.processes;
         result.not_watched = records
             .unwatched
             .iter()
@@ -232,6 +256,34 @@ impl<'r> Judge<'r> {
             .sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
     }
 
+    /// `except*` hands every error in a group to the clause for its type. When there are several of them,
+    /// the group is listed with the one that did the least about its errors.
+    fn at_its_clause(&mut self, mut c: Caught) -> Caught {
+        let members = std::mem::take(&mut c.members);
+        let strict = self.rules.strict && self.roots.is_mine(&c.caught.file);
+        let source = c
+            .source
+            .as_ref()
+            .filter(|_| matches!(c.stop, Stop::Handler | Stop::Replaced) && !members.is_empty());
+        let Some(parsed) = source.and_then(|path| self.parsed(path, strict)) else {
+            return c;
+        };
+        let clauses = members.into_iter().filter_map(|member| {
+            let bases: Vec<String> = c.bases.iter().cloned().chain(member).collect();
+            let names = bases.iter().map(String::as_str).collect();
+            let Site::Except(h) = parsed.catch_site(c.caught.line, false, &names) else {
+                return None;
+            };
+            let accepted = source::accepts(&h.accepts, &names);
+            let rank = (h.loses(strict) && !accepted, h.loses(strict), Reverse(h.line));
+            h.clause.starts_with("except*").then_some((rank, bases))
+        });
+        if let Some(((.., Reverse(line)), bases)) = clauses.max_by_key(|(rank, _)| *rank) {
+            (c.caught.line, c.bases) = (line, bases);
+        }
+        c
+    }
+
     fn swallowed(&mut self, c: &Caught) -> Swallowed {
         let raised = self.location(&c.raised);
         let mut caught = self.location(&c.caught);
@@ -243,32 +295,28 @@ impl<'r> Judge<'r> {
         let bases: HashSet<&str> = c.bases.iter().map(String::as_str).collect();
         let strict = self.rules.strict && mine;
         let parsed = c.source.as_ref().and_then(|path| self.parsed(path, strict));
-        let site = parsed.map(|p| p.catch_site(c.caught.line, &bases));
-        let (site, hidden, handler) = match site.filter(|_| c.stop == Stop::Handler) {
+        let site = parsed.map(|p| p.catch_site(c.caught.line, c.stop == Stop::With, &bases));
+        let (site, hidden, handler) = match site.filter(|_| c.stop.is_handler()) {
             _ if c.stop == Stop::Task => ("task", true, None),
             _ if c.stop == Stop::Gather => ("gather", strict, None),
+            _ if c.stop == Stop::Asked => ("future", strict, None),
+            _ if c.stop == Stop::Callback => ("callback", strict, None),
+            _ if c.stop == Stop::ExitCode => ("process", false, None),
             Some(Site::Finally) => ("finally", true, None),
             Some(Site::With { suppress }) => ("with", strict && suppress, None),
-            Some(Site::Except(h)) => (
-                "except",
-                h.swallows(strict) || (h.verdict == "reraised" && h.broad),
-                Some(h.clone()),
-            ),
+            Some(Site::Except(h)) => ("except", h.loses(strict), Some(h.clone())),
             _ => ("unknown", false, None),
         };
-        let kind = if mine || c.stop != Stop::Handler {
+        let kind = if mine || !c.stop.is_handler() {
             site
-        } else if Path::new(&c.caught.file)
-            .file_name()
-            .is_some_and(|n| n == "threading.py")
-        {
-            "thread"
         } else {
-            "library"
+            library_kind(&c.caught)
         };
-        // Python prints the traceback of an error that kills a thread, but the program goes on
-        let logged = c.logged && kind != "thread";
-        let hidden = hidden && !logged;
+        // Python prints the traceback of an error that kills a thread or a process, but the program
+        // goes on
+        let logged = c.logged && !matches!(kind, "thread" | "process");
+        let expected = c.expected && kind == "library";
+        let hidden = (hidden || kind == "process" && c.stop == Stop::Handler) && !logged && !expected;
         let ignored = match (&handler, parsed) {
             (Some(h), _) => source::accepts(&h.accepts, &bases),
             (None, Some(p)) => source::accepts(p.ignored_at(c.caught.line), &bases),
@@ -281,7 +329,11 @@ impl<'r> Judge<'r> {
             exc_type: c.exc_type.clone(),
             message: c.message.clone(),
             count: c.count,
-            reason: reason(kind, site, handler.as_ref(), logged),
+            reason: if expected && !logged {
+                "caught inside library code, which expects this type of error".into()
+            } else {
+                reason(kind, site, handler.as_ref(), logged, c.stop == Stop::Replaced)
+            },
             raised,
             caught,
             kind,
@@ -291,7 +343,7 @@ impl<'r> Judge<'r> {
             handler,
             tests: None,
         };
-        if hidden || swallowed.in_results() {
+        if swallowed.is_listed() {
             let baseline = self.rules.baseline.as_ref();
             swallowed.accepted = if mine && ignored {
                 Some("comment")
@@ -312,30 +364,58 @@ impl<'r> Judge<'r> {
     }
 
     fn parsed(&mut self, file: &str, strict: bool) -> Option<&Parsed> {
-        self.parsed
-            .entry(file.to_owned())
-            .or_insert_with(|| source::parse(file, strict).ok())
-            .as_ref()
+        let read = || source::parse(file, &source::read(self.py, file)?, strict).ok();
+        self.parsed.entry(file.to_owned()).or_insert_with(read).as_ref()
     }
 }
 
-/// Did pytest or unittest catch it? Then the test failed, was skipped or expected the error, and
-/// they say so.
-fn by_test_runner(c: &Caught) -> bool {
+/// Did something catch it only to pass it on? When pytest or unittest did, the test failed, was skipped
+/// or expected the error, and they say so. The server of a `multiprocessing` manager raises it again
+/// in the process that called it.
+fn is_passed_on(c: &Caught) -> bool {
     let file = c.caught.file.replace('\\', "/");
-    file.contains("/_pytest/") || file.ends_with("/unittest/case.py")
+    file.contains("/_pytest/") || file.ends_with("/unittest/case.py") || c.caught.function == "Server.serve_client"
+}
+
+/// `sys.exit()` in a thread or a worker process ends that one, and isn't an error. Ctrl+C ends all
+/// processes at once, and the program's own status says so.
+fn only_ends_it(c: &Caught) -> bool {
+    let is = |name: &str| c.bases.iter().any(|b| b == name);
+    match library_kind(&c.caught) {
+        "thread" => is("SystemExit"),
+        "process" => is("SystemExit") || is("KeyboardInterrupt"),
+        "pool" => is("KeyboardInterrupt"),
+        _ => false,
+    }
+}
+
+/// What kind of library code this is, for one that catches errors of the user's code.
+fn library_kind(place: &Place) -> &'static str {
+    match place {
+        p if p.file.replace('\\', "/").ends_with("/threading.py") => "thread",
+        p if p.ends_process() => "process",
+        p if p.is_pool() => "pool",
+        _ => "library",
+    }
 }
 
 /// Why the error counts as swallowed or not. `site` is what caught it, read from the source;
-/// `logged` is what was seen to happen, by whatever function the handler called.
-fn reason(kind: &str, site: &str, handler: Option<&Handler>, logged: bool) -> String {
+/// `logged` is what was seen to happen, by whatever function the handler called. For `replaced` see
+/// `Stop::Replaced`.
+fn reason(kind: &str, site: &str, handler: Option<&Handler>, logged: bool, replaced: bool) -> String {
+    const LOST: &str = "it was lost when that one was raised again";
     let judged = match (site, handler) {
         ("except", Some(h)) if logged => format!("`{}` {}", h.clause, source::verdict_text("logged")),
+        ("except", Some(h)) if replaced => format!("`{}` raised another error without `from`; {LOST}", h.clause),
+        ("finally", _) if replaced => format!("a `finally` block raised another error; {LOST}"),
         ("except", Some(h)) if h.verdict == "reraised" => format!("`{}` did not reach its `raise` this time", h.clause),
         ("except", Some(h)) => format!("`{}` {}", h.clause, source::verdict_text(h.verdict)),
         ("with", _) => "suppressed by a `with` block".into(),
         ("finally", _) => "dropped by a `finally` block (return/break/continue inside it)".into(),
         ("gather", _) => "returned as a result by `gather(return_exceptions=True)`".into(),
+        ("future", _) => "returned by the future's `exception()`".into(),
+        ("callback", _) => "passed to the pool's `error_callback`".into(),
+        ("process", _) => "killed its worker process; the program looked at its exit code".into(),
         ("task", _) if logged => "ended its asyncio task".into(),
         ("task", _) => return "ended its asyncio task; the rest of the program kept going".into(),
         _ if kind == "library" => return "caught inside library code (source not available)".into(),
@@ -348,6 +428,8 @@ fn reason(kind: &str, site: &str, handler: Option<&Handler>, logged: bool) -> St
     };
     match kind {
         "thread" => "killed its thread; the rest of the program kept going".into(),
+        "process" if site != "process" => "killed its worker process; the rest of the program kept going".into(),
+        "pool" if !logged => "kept as the result of a task; nothing read it".into(),
         "library" => format!("caught inside library code: {judged}"),
         _ => judged,
     }

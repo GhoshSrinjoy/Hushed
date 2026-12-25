@@ -1,6 +1,8 @@
 //! Static side: parse Python source with tree-sitter and describe its functions and `except` blocks.
 
 use indexmap::IndexMap;
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use tree_sitter::{Node, Parser, Tree};
@@ -80,6 +82,12 @@ impl Handler {
             _ => false,
         }
     }
+
+    /// Did it swallow an error that it caught, and that nobody has seen since then? One with a `raise` can
+    /// have gone another way.
+    pub fn loses(&self, strict: bool) -> bool {
+        self.swallows(strict) || (self.verdict == "reraised" && self.broad)
+    }
 }
 
 /// Does a `# hushed: ignore` comment naming `types` accept an exception with these classes?
@@ -128,51 +136,80 @@ pub enum Site<'p> {
     Unknown,
 }
 
-pub fn analyze_file(path: &str, strict: bool) -> FileReport {
-    parse(path, strict)
-        .map(|p| p.report)
-        .unwrap_or_else(|error| FileReport {
-            path: path.to_owned(),
-            error: Some(error),
-            ..Default::default()
-        })
+pub fn analyze_file(py: Python<'_>, path: &str, strict: bool) -> FileReport {
+    let analyze = || {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let parsed = parse(path, &bytes, strict)?;
+        let error = parsed.tree.root_node().has_error();
+        match error.then(|| syntax_error(py, path, &bytes)).flatten() {
+            Some(error) => Err(error),
+            None => Ok(parsed.report),
+        }
+    };
+    analyze().unwrap_or_else(|error| FileReport {
+        path: path.to_owned(),
+        error: Some(error),
+        ..Default::default()
+    })
 }
 
-pub fn parse(path: &str, strict: bool) -> Result<Parsed, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let body = if bytes.starts_with(b"\xef\xbb\xbf") {
-        bytes[3..].to_vec()
-    } else {
-        bytes
+/// What Python says about a file in which the grammar doesn't know everything: nothing, if that is only new syntax.
+fn syntax_error(py: Python<'_>, path: &str, bytes: &[u8]) -> Option<String> {
+    let parse = || -> PyResult<()> {
+        let warnings = py.import("warnings")?;
+        let quiet = warnings.call_method0("catch_warnings")?;
+        quiet.call_method0("__enter__")?;
+        warnings.call_method1("simplefilter", ("ignore",))?;
+        let parsed = py.import("ast")?.call_method1("parse", (PyBytes::new(py, bytes), path));
+        quiet.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
+        parsed.map(drop)
     };
-    let source = String::from_utf8(body)
-        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-        .into_bytes();
+    let error = parse().err()?;
+    let value = error.value(py);
+    let line = value.getattr("lineno").and_then(|line| line.extract::<usize>());
+    let what = value.getattr("msg").and_then(|what| what.extract::<String>());
+    Some(match (line, what) {
+        (Ok(line), Ok(what)) => format!("syntax error at line {line}: {what}"),
+        _ => error.to_string(),
+    })
+}
+
+/// The source of a module. It can be in a zip file, as `app.zip/module.py`.
+pub fn read(py: Python<'_>, path: &str) -> Option<Vec<u8>> {
+    let in_zip = || -> PyResult<Vec<u8>> {
+        let archive = py.import("zipimport")?.call_method1("zipimporter", (path,))?;
+        archive.call_method1("get_data", (path,))?.extract()
+    };
+    std::fs::read(path).ok().or_else(|| in_zip().ok())
+}
+
+/// The grammar can be older than the syntax in a file. It skips what it doesn't know and goes on after that.
+pub fn parse(path: &str, bytes: &[u8], strict: bool) -> Result<Parsed, String> {
+    let body = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let source = String::from_utf8_lossy(body).into_owned().into_bytes();
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_python::LANGUAGE.into())
         .map_err(|e| e.to_string())?;
     let tree = parser.parse(&source, None).ok_or("could not parse the file")?;
-    let mut report = FileReport {
-        path: path.to_owned(),
-        ..Default::default()
-    };
     let root = tree.root_node();
     let ignores = ignores(root, &source);
-    if root.has_error() {
-        report.error = Some(format!("syntax error at line {}", first_error_line(root)));
-    } else {
-        let mut c = Collector {
-            src: &source,
-            strict,
-            ignores: ignores.clone(),
-            stack: vec![("module", "<module>".into())],
-            ..Collector::default()
-        };
-        c.visit(root);
-        (report.functions, report.handlers, report.prints, report.variables) =
-            (c.functions, c.handlers, c.prints, c.variables);
-    }
+    let mut c = Collector {
+        src: &source,
+        strict,
+        ignores: ignores.clone(),
+        stack: vec![("module", "<module>".into())],
+        ..Collector::default()
+    };
+    c.visit(root);
+    let report = FileReport {
+        path: path.to_owned(),
+        functions: c.functions,
+        handlers: c.handlers,
+        prints: c.prints,
+        variables: c.variables,
+        error: None,
+    };
     Ok(Parsed {
         source,
         tree,
@@ -187,57 +224,64 @@ impl Parsed {
         self.ignores.get(&line).map_or(&[], Vec::as_slice)
     }
 
-    /// Find the construct that caught an exception at `line`. Python reports the first clause of a
-    /// try statement as the catch point even when a later clause matched, so the clause is picked
-    /// by matching the exception's class names (`type_names`: every class in its MRO).
-    pub fn catch_site(&self, line: usize, type_names: &HashSet<&str>) -> Site<'_> {
+    /// Find the construct that caught an exception. `line` is where its code starts. For a `try`
+    /// statement that is the header of its first clause even when a later one matched, so the clause
+    /// is picked by matching the exception's class names (`type_names`: every class in its MRO). For
+    /// `finally` it is in the first statement of the block. That can be a `with` as well, so `is_with`
+    /// has to say if this was the end of one.
+    pub fn catch_site(&self, line: usize, is_with: bool, type_names: &HashSet<&str>) -> Site<'_> {
         let mut innermost: Option<Node> = None;
         let mut stack = vec![self.tree.root_node()];
         while let Some(n) = stack.pop() {
-            let (start, end) = (line_of(n), n.end_position().row + 1);
-            if line < start || line > end {
+            if line < line_of(n) || line > n.end_position().row + 1 {
                 continue;
             }
-            match n.kind() {
-                "with_statement" if start == line => {
-                    let suppress = is_suppress(n, &self.source);
-                    return Site::With { suppress };
-                }
-                "try_statement" if innermost.is_none_or(|t| start > line_of(t)) => innermost = Some(n),
-                _ => {}
+            let children = children(n);
+            let in_header = || {
+                let colon = children.iter().find(|c| c.kind() == ":");
+                colon.is_some_and(|colon| line <= line_of(*colon))
+            };
+            let can_be = match n.kind() {
+                "with_statement" => is_with && in_header(),
+                "except_clause" => !is_with && in_header(),
+                "finally_clause" => !is_with,
+                _ => n.is_error(), // something on this line isn't known
+            };
+            if can_be && innermost.is_none_or(|i| i.start_byte() < n.start_byte()) {
+                innermost = Some(n);
             }
-            stack.extend(children(n));
+            stack.extend(children);
         }
-        let Some(try_node) = innermost else {
-            return Site::Unknown;
-        };
-        let parts = named(try_node);
-        let finally_start = parts
-            .iter()
-            .find(|p| p.kind() == "finally_clause")
-            .and_then(|f| named(*f).into_iter().find(|b| b.kind() == "block"))
-            .and_then(|b| named(b).first().map(|s| line_of(*s)));
-        if finally_start.is_some_and(|f| line >= f) {
-            return Site::Finally; // return/break/continue inside `finally` dropped it
-        }
-        let clauses: Vec<Node> = parts.into_iter().filter(|p| p.kind() == "except_clause").collect();
-        let Some(first) = clauses.first() else {
-            return Site::Unknown;
-        };
-        let clause = clauses.iter().find(|c| self.matches(**c, type_names)).unwrap_or(first);
-        match self.report.handlers.iter().find(|h| h.line == line_of(*clause)) {
-            Some(h) => Site::Except(h),
+        match innermost {
+            Some(n) if n.is_error() => Site::Unknown,
+            Some(n) if n.kind() == "with_statement" => Site::With {
+                suppress: is_suppress(n, &self.source),
+            },
+            Some(n) if n.kind() == "finally_clause" => Site::Finally, // by a return/break/continue in it
+            Some(first) => {
+                let mut clauses = first.parent().map(named).unwrap_or_default();
+                clauses.retain(|c| c.kind() == "except_clause");
+                let is_known = |c: &Node| {
+                    children(*c)
+                        .iter()
+                        .all(|part| part.kind() == "block" || !part.has_error())
+                };
+                if !clauses.iter().all(is_known) {
+                    return Site::Unknown;
+                }
+                let clause = clauses.into_iter().find(|c| self.matches(*c, type_names));
+                let clause = clause.unwrap_or(first);
+                let handler = self.report.handlers.iter().find(|h| h.line == line_of(clause));
+                handler.map_or(Site::Unknown, Site::Except)
+            }
             None => Site::Unknown,
         }
     }
 
     fn matches(&self, clause: Node, type_names: &HashSet<&str>) -> bool {
-        match caught_types(clause) {
-            None => true,
-            Some(expr) => identifiers(expr, &self.source)
-                .iter()
-                .any(|n| type_names.contains(n.as_str())),
-        }
+        let types = caught_types(clause);
+        let names = types.iter().flat_map(|t| identifiers(*t, &self.source));
+        types.is_empty() || names.into_iter().any(|n| type_names.contains(n.as_str()))
     }
 }
 
@@ -414,8 +458,10 @@ impl Collector<'_> {
 
 fn handler(node: Node, scope: &str, src: &[u8], ignores: &Ignores, strict: bool) -> Handler {
     let types = caught_types(node);
-    let catches = types.map(|t| one_line(text(t, src))).unwrap_or_default();
-    let broad = types.is_none_or(|t| identifiers(t, src).iter().any(|n| BROAD.contains(&n.as_str())));
+    let catches: Vec<String> = types.iter().map(|t| one_line(text(*t, src))).collect();
+    let catches = catches.join(", ");
+    let mut names = types.iter().flat_map(|t| identifiers(*t, src));
+    let broad = types.is_empty() || names.any(|n| BROAD.contains(&n.as_str()));
     let verdict = named(node)
         .into_iter()
         .find(|n| n.kind() == "block")
@@ -491,14 +537,16 @@ fn one_line(types: &str) -> String {
         .replace(" )", ")")
 }
 
-/// The type expression of an `except` clause (without its `as name`), or None for a bare `except:`.
-fn caught_types(clause: Node) -> Option<Node> {
-    let value = clause.child_by_field_name("value")?;
-    if value.kind() == "as_pattern" {
-        named(value).first().copied()
-    } else {
-        Some(value)
-    }
+/// The type expressions of an `except` clause (without its `as name`). A bare `except:` has none, and since
+/// Python 3.14 there can be several: `except KeyError, ValueError:`.
+fn caught_types(clause: Node) -> Vec<Node> {
+    let mut cursor = clause.walk();
+    let values = clause.children_by_field_name("value", &mut cursor);
+    let types = values.filter_map(|value| match value.kind() {
+        "as_pattern" => named(value).first().copied(),
+        _ => Some(value),
+    });
+    types.collect()
 }
 
 fn classify(block: Node, src: &[u8]) -> &'static str {
@@ -686,17 +734,6 @@ fn walk_own(node: Node) -> Vec<Node> {
         out.push(n);
     }
     out
-}
-
-fn first_error_line(root: Node) -> usize {
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
-        if n.is_error() || n.is_missing() {
-            return line_of(n);
-        }
-        stack.extend(children(n).into_iter().rev());
-    }
-    1
 }
 
 fn children(node: Node) -> Vec<Node> {

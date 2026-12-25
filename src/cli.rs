@@ -2,7 +2,8 @@
 
 use crate::baseline::Baseline;
 use crate::judge::{Rules, RunResult};
-use crate::{paths, report, source, tracer};
+use crate::tracer::{self, Program};
+use crate::{paths, report, source};
 use clap::{Args, Parser, Subcommand};
 use pyo3::prelude::*;
 use std::path::Path;
@@ -109,19 +110,15 @@ pub fn main(py: Python<'_>, argv: Vec<String>) -> PyResult<i32> {
 
 fn run(py: Python<'_>, args: RunArgs) -> PyResult<i32> {
     let target = args.command[0].clone();
-    let path = Path::new(&target);
-    let mut roots = if args.module {
-        vec![paths::absolute(".")]
-    } else if path.is_dir() {
-        vec![paths::absolute(&target)]
-    } else if path.is_file() {
-        let script = paths::absolute(&target);
-        vec![Path::new(&script)
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or(script)]
+    let path = paths::absolute(&target);
+    let (program, mut roots) = if args.module {
+        (Program::Module, vec![paths::absolute(".")])
     } else {
-        return complain(py, &format!("can't open file '{target}': no such file"));
+        match Program::at(&path) {
+            Ok(program) if Path::new(&path).is_dir() => (program, vec![path]),
+            Ok(program) => (program, paths::folders(&path)),
+            Err(e) => return complain(py, &format!("can't open file '{target}': {e}")),
+        }
     };
     if let Err(e) = paths::check(&args.include) {
         return complain(py, &e);
@@ -140,7 +137,7 @@ fn run(py: Python<'_>, args: RunArgs) -> PyResult<i32> {
     let options = tracer::Options {
         target,
         args: args.command[1..].to_vec(),
-        module: args.module,
+        program,
         roots,
         timing: !args.exceptions_only,
         all: args.all,
@@ -173,7 +170,7 @@ fn analyze(py: Python<'_>, args: AnalyzeArgs) -> PyResult<i32> {
     if files.is_empty() {
         return complain(py, "no Python files found");
     }
-    let reports: Vec<source::FileReport> = files.iter().map(|f| source::analyze_file(f, args.strict)).collect();
+    let reports: Vec<source::FileReport> = files.iter().map(|f| source::analyze_file(py, f, args.strict)).collect();
     report::print_analysis(py, &reports, args.verbose)?;
     if let Some(file) = &args.json {
         if let Err(e) = write_json(file, &report::analysis_json(&reports)) {
@@ -229,7 +226,7 @@ pub fn write_files(
     let baseline = Baseline::of(&result.swallowed);
     baseline.write(file)?;
     let n = baseline.len();
-    let what = if n == 1 { "swallowed error" } else { "swallowed errors" };
+    let what = if n == 1 { "error" } else { "errors" };
     Ok(Some(format!("wrote {n} {what} to {file}")))
 }
 

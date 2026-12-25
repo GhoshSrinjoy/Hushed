@@ -1,6 +1,6 @@
 //! Library functions that say what became of an error when no exception event does: something
-//! formats its traceback, or asyncio puts it in a list of results. They are recognised by their code
-//! object when they start, and their arguments are read from their frame. Nothing is patched.
+//! formats its traceback, or it is returned as a result. They are recognised by their code object
+//! when they start, and their arguments are read from their frame. Nothing is patched.
 
 use pyo3::prelude::*;
 
@@ -17,14 +17,30 @@ pub enum Hook {
     GatherDone,
     /// asyncio logs an error that nobody else took care of ("Task exception was never retrieved").
     Complaint,
+    /// Someone calls `exception()` of a `concurrent.futures` future.
+    Asked,
+    /// Such a future gets an error for its result.
+    Failed,
+    /// A task of a `multiprocessing` pool is done.
+    PoolResult,
     /// `multiprocessing` starts a worker process.
     Worker,
+    /// Someone looks at the exit code of such a process.
+    ExitCode,
+    /// A worker process wraps the error of a task, to send it back as the result.
+    SentBack,
+    /// A process sends something to another one, for example that result.
+    Sends,
+    /// A worker process is about to end.
+    Ends,
     /// `subprocess` starts a program.
     Subprocess,
+    /// A framework looks for the function that the program registered for an error.
+    Lookup,
 }
 
 /// Functions known by module and name.
-const KNOWN: [(&str, &str, Hook); 8] = [
+const KNOWN: [(&str, &str, Hook); 11] = [
     ("traceback", "TracebackException.__init__", Hook::Traceback),
     ("rich.traceback", "Traceback.extract", Hook::Report),
     // pytest reports every error it makes one of these of: failed tests, skipped ones, ...
@@ -36,11 +52,33 @@ const KNOWN: [(&str, &str, Hook); 8] = [
         "BaseEventLoop.default_exception_handler",
         Hook::Complaint,
     ),
-    ("multiprocessing.process", "BaseProcess.start", Hook::Worker),
+    ("concurrent.futures._base", "Future.exception", Hook::Asked),
+    ("concurrent.futures._base", "Future.set_exception", Hook::Failed),
+    ("multiprocessing.pool", "ApplyResult._set", Hook::PoolResult),
+    ("multiprocessing.pool", "MapResult._set", Hook::PoolResult),
     ("subprocess", "Popen._execute_child", Hook::Subprocess),
 ];
-/// Library functions that do this whatever library they are in.
+/// Functions known by name in any library: `multiprocessing` has copies and extensions, such as
+/// `multiprocess` and `loky`.
+const ANYWHERE: [(&str, Hook); 7] = [
+    ("BaseProcess.start", Hook::Worker),
+    ("BaseProcess.exitcode", Hook::ExitCode),
+    ("ExceptionWithTraceback.__init__", Hook::SentBack),
+    ("_ExceptionWithTraceback.__init__", Hook::SentBack),
+    ("Connection._send_bytes", Hook::Sends),
+    ("PipeConnection._send_bytes", Hook::Sends),
+    ("_flush_std_streams", Hook::Ends),
+];
+/// Functions and methods of any library that report an error, whatever class they are in.
 const REPORTERS: [&str; 3] = ["capture_exception", "format_exception", "print_exception"];
+/// The same for `Hook::Lookup`. Flask, Quart and Falcon have the first one, Starlette (FastAPI) and Django Ninja the
+/// second, Litestar the third, and Sanic the last.
+const LOOKUPS: [&str; 4] = [
+    "_find_error_handler",
+    "_lookup_exception_handler",
+    "get_exception_handler",
+    "_full_lookup",
+];
 
 /// The hook for a function that isn't the user's, if it is one of these.
 pub fn find(code: &Bound<'_, PyAny>) -> Option<Hook> {
@@ -51,10 +89,14 @@ pub fn find(code: &Bound<'_, PyAny>) -> Option<Hook> {
     if let Some((_, _, hook)) = known {
         return Some(*hook);
     }
-    let reports = qualname
-        .rsplit('.')
-        .next()
-        .is_some_and(|name| REPORTERS.contains(&name));
+    if let Some((_, hook)) = ANYWHERE.iter().find(|(name, _)| *name == qualname) {
+        return Some(*hook);
+    }
+    let name = qualname.rsplit('.').next().unwrap_or_default();
+    if LOOKUPS.contains(&name) {
+        return Some(Hook::Lookup);
+    }
+    let reports = REPORTERS.contains(&name);
     // those in `traceback` itself end up in `TracebackException`, which knows if there is a traceback
     (reports && !is_function(code, "traceback", &qualname)).then_some(Hook::Report)
 }

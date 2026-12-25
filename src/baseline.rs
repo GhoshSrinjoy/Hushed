@@ -1,4 +1,4 @@
-//! A baseline: the swallowed errors you know about and accept for now, so that only new ones count.
+//! A baseline: the errors you know about and accept for now, so that only new ones count.
 //!
 //! It names an error by its type and the functions that raised and caught it. Line numbers and
 //! messages are left out, because every edit moves the first and every run can change the second.
@@ -47,11 +47,11 @@ impl Known {
 }
 
 impl Baseline {
-    /// Every error that counts as swallowed in this report.
+    /// Every error that this report lists: swallowed, returned as a result, or caught by code that can't be read.
     pub fn of(swallowed: &[Swallowed]) -> Self {
         Baseline {
             tool: "hushed".into(),
-            baseline: swallowed.iter().filter(|s| s.hidden).map(Known::of).collect(),
+            baseline: swallowed.iter().filter(|s| s.is_listed()).map(Known::of).collect(),
         }
     }
 

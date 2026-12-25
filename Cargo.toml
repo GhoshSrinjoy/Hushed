@@ -3,7 +3,7 @@ name = "hushed"
 version = "0.3.0"
 edition = "2021"
 publish = false
-description = "Run a Python script unchanged and see what actually happened, including the errors it swallowed"
+description = "Find the errors your Python code swallowed: run your tests or any script unchanged and see what the except blocks hid"
 license = "MIT"
 repository = "https://github.com/GhoshSrinjoy/Hushed"
 

@@ -8,16 +8,12 @@ The tool is written in Rust (see src/ in the repository) and compiled into `hush
 this package only loads it.
 """
 import sys
-from importlib.metadata import PackageNotFoundError, version
-
-try:
-    __version__ = version("hushed")
-except PackageNotFoundError:  # a source checkout that was never installed
-    __version__ = "unknown"
 
 # Without 3.12 or the compiled part there is nothing to watch with; the `hushed` command explains.
+__version__ = "unknown"
 if sys.version_info >= (3, 12):
     try:
+        from hushed._native import __version__ as __version__
         from hushed._native import watch as _watch
     except ImportError:
         pass

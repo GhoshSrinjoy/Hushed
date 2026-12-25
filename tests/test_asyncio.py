@@ -141,8 +141,8 @@ class AsyncioTests(unittest.TestCase):
     def test_results_of_gather(self):
         report = self.report("in_results", "in_results_and_raised", "in_results_and_logged")
         self.assertEqual(hidden(report), {})
-        self.assertEqual(report["summary"]["returned_by_gather"], 1)
-        self.assertIn("no swallowed errors found, but\n! 1 error was returned by gather() and never raised or logged\n",
+        self.assertEqual(report["summary"]["returned_as_results"], 1)
+        self.assertIn("no swallowed errors found, but\n! 1 error was returned as a result, and never raised or logged\n",
                       self.err)
         self.assertNotIn("✓", self.err)
         at = {s["caught"]["function"]: s["caught"]["line"] for s in report["swallowed"] if s["kind"] == "gather"}
@@ -162,7 +162,7 @@ class AsyncioTests(unittest.TestCase):
     def test_accepted_results_of_gather(self):
         for options in [], ["--strict"]:
             report = self.report("in_results_on_purpose", options=options)
-            self.assertEqual((hidden(report), report["summary"]["returned_by_gather"]), ({}, 0))
+            self.assertEqual((hidden(report), report["summary"]["returned_as_results"]), ({}, 0))
             self.assertEqual(accepted(report), {("in_results_on_purpose", "TimeoutError"): "comment"})
             self.assertIn("✓ no new swallowed errors", self.err)
 
@@ -172,7 +172,7 @@ class AsyncioTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         report = self.project.report()
         self.assertEqual(hidden(report), {("worker", "TimeoutError"): 1})
-        self.assertEqual(report["summary"]["returned_by_gather"], 1)
+        self.assertEqual(report["summary"]["returned_as_results"], 1)
         self.assertIn("Task exception was never retrieved", proc.stderr)  # asyncio's own message still comes
 
 

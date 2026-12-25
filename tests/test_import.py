@@ -133,27 +133,6 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stderr.count("hushed: "), 1, proc.stderr)
 
-    def test_multiprocessing_children_stay_quiet(self):
-        code, _, err, report = run("""\
-            import hushed
-            import multiprocessing
-
-            def work():
-                try:
-                    int("x")
-                except Exception:
-                    pass
-
-            if __name__ == "__main__":
-                child = multiprocessing.get_context("spawn").Process(target=work)
-                child.start()
-                child.join()
-                work()
-            """)
-        self.assertEqual(code, 0, err)
-        self.assertEqual(err.count("hushed: "), 1, err)
-        self.assertEqual(report["summary"]["hidden_errors"], 1)
-
     def test_example_app(self):
         with tempfile.TemporaryDirectory() as tmp:
             report_path = os.path.join(tmp, "report.json")

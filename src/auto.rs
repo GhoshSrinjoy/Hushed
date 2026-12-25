@@ -3,7 +3,8 @@
 //!
 //! The report is printed by an `atexit` handler. By then Python has printed the traceback of an
 //! uncaught exception (and left it in `sys.last_exc`); a `sys.exit()` code is remembered by the
-//! monitor. Only the main process reports: forked and `multiprocessing` children stay quiet.
+//! monitor. Only the main process reports: forked and `multiprocessing` children leave their records
+//! to it.
 
 use crate::baseline::Baseline;
 use crate::cli;
@@ -12,8 +13,6 @@ use crate::paths;
 use crate::report;
 use crate::tracer::Watch;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -42,6 +41,11 @@ impl Session {
         if self.done.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        if self.watch.in_fork() {
+            self.watch.monitor.get().end(py);
+            return Ok(());
+        }
+        wait_for_children(py);
         self.watch.stop(py);
         let mut result = RunResult::new(&self.target, self.watch.timing);
         result.seconds = self.started.elapsed().as_secs_f64();
@@ -64,7 +68,7 @@ impl Session {
     /// Stop watching without a report.
     fn cancel(&self, py: Python<'_>) {
         if !self.done.swap(true, Ordering::SeqCst) {
-            self.watch.stop(py);
+            self.watch.cancel(py);
         }
     }
 }
@@ -73,7 +77,7 @@ impl Session {
 /// program run.
 #[pyfunction]
 pub fn watch(py: Python<'_>) -> PyResult<()> {
-    if lock().is_some() || switched_off() || in_child(py).unwrap_or(false) {
+    if lock().is_some() || switched_off("HUSHED") || in_child(py).unwrap_or(false) {
         return Ok(());
     }
     if let Err(e) = start(py) {
@@ -92,8 +96,7 @@ pub fn cancel(py: Python<'_>) {
 }
 
 fn start(py: Python<'_>) -> PyResult<()> {
-    let (entry, folder) = main_module(py)?;
-    let mut roots = vec![folder];
+    let (entry, mut roots) = main_module(py)?;
     if let Some(dirs) = setting("HUSHED_INCLUDE") {
         let dirs = std::env::split_paths(&dirs).map(|d| d.to_string_lossy().into_owned());
         let dirs: Vec<String> = dirs.filter(|d| !d.is_empty()).collect();
@@ -117,6 +120,7 @@ fn start(py: Python<'_>) -> PyResult<()> {
         }
     }
     let watch = Watch::start(py, &roots, !flag("HUSHED_EXCEPTIONS_ONLY"))?;
+    watch.monitor.get().know_callers(py)?; // the program's own file has started already
     let session = Session {
         watch,
         target: target(py)?,
@@ -132,16 +136,7 @@ fn start(py: Python<'_>) -> PyResult<()> {
     let session = Bound::new(py, session)?;
     let registered = py
         .import("atexit")?
-        .call_method1("register", (session.getattr("report")?,))
-        .and_then(|_| {
-            let os = py.import("os")?;
-            if os.hasattr("register_at_fork")? {
-                let kwargs = PyDict::new(py);
-                kwargs.set_item("after_in_child", session.getattr("cancel")?)?;
-                os.call_method("register_at_fork", (), Some(&kwargs))?;
-            }
-            Ok(())
-        });
+        .call_method1("register", (session.getattr("report")?,));
     if let Err(e) = registered {
         session.get().cancel(py);
         return Err(e);
@@ -162,9 +157,29 @@ fn flag(name: &str) -> bool {
     setting(name).is_some_and(|v| !["0", "false", "no", "off"].contains(&v.trim().to_lowercase().as_str()))
 }
 
-/// `HUSHED=0` (or `false`, `no`, `off`) makes `import hushed` do nothing.
-fn switched_off() -> bool {
-    setting("HUSHED").is_some_and(|_| !flag("HUSHED"))
+/// `HUSHED=0` (or `false`, `no`, `off`) makes `import hushed` do nothing, and `HUSHED_WORKERS=0`
+/// leaves other processes alone.
+pub fn switched_off(name: &str) -> bool {
+    setting(name).is_some_and(|_| !flag(name))
+}
+
+/// When `multiprocessing` was imported before hushed, its own `atexit` handler hasn't run yet: it
+/// waits for the processes that are still running, or ends them if they are daemons.
+fn wait_for_children(py: Python<'_>) {
+    let wait = || -> PyResult<()> {
+        let modules = py.import("sys")?.getattr("modules")?;
+        if let Ok(process) = modules.get_item("multiprocessing.process") {
+            if process.call_method0("active_children")?.is_truthy()? {
+                modules
+                    .get_item("multiprocessing.util")?
+                    .call_method0("_exit_function")?;
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = wait() {
+        e.write_unraisable(py, None); // Ctrl+C, for one
+    }
 }
 
 /// A `multiprocessing` child: either re-importing the main script before it starts, or running.
@@ -181,10 +196,10 @@ fn in_child(py: Python<'_>) -> PyResult<bool> {
         .is_ok_and(|v| v.is_truthy().unwrap_or(false)))
 }
 
-/// The program's own file, and the folder whose code is watched, chosen the way `hushed run` chooses
-/// it: the script's folder (or the folder given to `python folder/`), else the current directory
+/// The program's own file, and the folders whose code is watched, chosen the way `hushed run` chooses
+/// them: the script's folder (or the folder given to `python folder/`), else the current directory
 /// (`python -m`, `-c`, a REPL).
-fn main_module(py: Python<'_>) -> PyResult<(Option<String>, String)> {
+fn main_module(py: Python<'_>) -> PyResult<(Option<String>, Vec<String>)> {
     let main = py.import("sys")?.getattr("modules")?.get_item("__main__").ok();
     let file = main
         .as_ref()
@@ -194,11 +209,11 @@ fn main_module(py: Python<'_>) -> PyResult<(Option<String>, String)> {
         .and_then(|m| m.getattr("__spec__").ok())
         .filter(|spec| !spec.is_none())
         .and_then(|spec| spec.getattr("name").ok()?.extract::<String>().ok());
-    let folder = match (&file, module.as_deref()) {
-        (Some(file), None | Some("__main__")) => Path::new(file).parent().map(|p| p.to_string_lossy().into_owned()),
-        _ => None,
+    let folders = match (&file, module.as_deref()) {
+        (Some(file), None | Some("__main__")) => paths::folders(file),
+        _ => vec![paths::absolute(".")],
     };
-    Ok((file, folder.unwrap_or_else(|| paths::absolute("."))))
+    Ok((file, folders))
 }
 
 /// What the report calls the program: the script as it was given to Python.

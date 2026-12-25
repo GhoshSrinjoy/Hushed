@@ -45,6 +45,20 @@ Only broad handlers (`except:`, `except Exception`, `except BaseException`) can 
 Errors caught on purpose (by a handler for a specific exception type, logged with a traceback, or
 suppressed with `contextlib.suppress`) are counted on a separate line. Add `--all` to list them too.
 
+## Your tests
+
+Installing hushed gives pytest an option. The report comes after the tests, and each error has the name of
+the test it happened in:
+
+```bash
+pytest --hushed
+```
+
+![pytest -q --hushed examples/shop](images/pytest.svg)
+
+All three tests pass, but in one of them `checkout` swallowed a `TypeError`.
+[Using hushed with pytest](pytest.md) has the code, and how to fail a build on new ones.
+
 ## Or import it
 
 If the program is started some other way (a launcher, an IDE, a scheduler), add one line at the
@@ -74,6 +88,7 @@ hushed analyze src/
 
 ## Next steps
 
+- [Using hushed with pytest](pytest.md): the errors your tests don't notice
 - [Commands](commands.md): all options, exit codes, and which code is watched
 - [The report](report.md): exactly how each `except` block is judged, and the JSON format
 - [Using hushed in CI](ci.md): fail a nightly job when it swallows errors

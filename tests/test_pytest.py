@@ -159,7 +159,7 @@ class PytestTests(unittest.TestCase):
     def test_does_nothing_unless_asked(self):
         code, out, _ = self.pytest()
         self.assertEqual((code, "hushed" in out), (0, False), out)
-        self.project.write("conftest.py", "import sys\n\ndef pytest_unconfigure():\n    assert 'hushed' not in sys.modules\n")
+        self.project.write("conftest.py", "import sys\n\ndef pytest_unconfigure():\n    assert not {'hushed', 'pytest_hushed.watching'} & set(sys.modules)\n")
         self.assertEqual(self.pytest()[0], 0)
 
     def test_fail(self):
@@ -181,7 +181,7 @@ class PytestTests(unittest.TestCase):
     def test_baseline(self):
         code, out, _ = self.pytest("--hushed-write-baseline", "known.json", "--hushed-fail")
         self.assertEqual(code, 0, out)
-        self.assertIn("wrote 3 swallowed errors to ", out)
+        self.assertIn("wrote 3 errors to ", out)
         options = "--hushed-baseline", "known.json", "--hushed-fail"
         code, _, text = self.pytest(*options)
         self.assertEqual(code, 0)
@@ -289,6 +289,48 @@ class PytestTests(unittest.TestCase):
         code, out, text = self.pytest("--hushed", env={"PYTHONIOENCODING": "cp1252"})
         self.assertEqual(code, 0, out)
         self.assertIn("x 3 errors were swallowed, 5 times in all (the tests passed)\n", text)
+
+    def test_worker_processes(self):
+        self.project.write("test_shop.py", """\
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
+
+            import pytest
+            from shop import price
+
+            def serve(connection):
+                while text := connection.recv():
+                    connection.send(price(text))
+
+            @pytest.fixture(scope="module")
+            def ask():
+                here, there = multiprocessing.Pipe()
+                process = multiprocessing.get_context("spawn").Process(target=serve, args=[there])
+                process.start()
+
+                def ask(text):
+                    here.send(text)
+                    return here.recv()
+                yield ask
+                here.send(None)
+                process.join()
+
+            def test_good(ask):
+                assert ask("1.5") == 1.5
+
+            @pytest.mark.parametrize("n", range(50))
+            def test_bad(ask, n):   # less than a millisecond each
+                assert ask("one") == 0
+
+            def test_own_pool():
+                with ProcessPoolExecutor(1) as executor:
+                    assert executor.submit(price, "four").result() == 0
+            """)
+        report, text = self.report()
+        found = next(s for s in report["swallowed"] if s["caught"]["function"] == "price")
+        self.assertEqual((found["count"], found["tests"]), (51, [
+            *(f"test_shop.py::test_bad[{n}]" for n in range(50)), "test_shop.py::test_own_pool"]))
+        self.assertEqual((report["processes"], report["not_watched"]), (3, []))
 
     @unittest.skipUnless(importlib.util.find_spec("xdist"), "needs pytest-xdist")
     def test_xdist(self):

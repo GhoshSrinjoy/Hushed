@@ -1,7 +1,7 @@
 # hushed documentation
 
-`hushed` runs a Python script unchanged and tells you what actually happened, including every error
-that was raised and then swallowed.
+`hushed` runs your tests or any Python script unchanged and reports every error that was raised and then
+swallowed.
 
 | Page | What it covers |
 | --- | --- |

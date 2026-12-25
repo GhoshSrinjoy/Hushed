@@ -11,8 +11,8 @@ hushed run [OPTIONS] SCRIPT [ARGS]...
 hushed run [OPTIONS] -m MODULE [ARGS]...
 ```
 
-Runs a script, a folder with a `__main__.py`, or (with `-m`) a module, exactly as `python` would:
-same `sys.argv`, same `sys.path[0]`, and `__name__ == "__main__"`. The script's output is untouched.
+Runs a script, a folder or zip file with a `__main__.py`, or (with `-m`) a module, exactly as `python`
+would: same `sys.argv`, same `sys.path`, and `__name__ == "__main__"`. The script's output is untouched.
 The report goes to stderr when the script is done, which includes the threads it left running and its
 `atexit` handlers, and also after a crash or Ctrl+C.
 
@@ -28,9 +28,9 @@ hushed run --all job.py --verbose     # --all is for hushed, --verbose is for jo
 | `--all` | Also list errors that were caught on purpose (without it they are only counted), and the functions that never ran in every watched file, not only in the script itself. |
 | `--exceptions-only` | Skip timing. The script runs at full speed, and only swallowed errors are reported. |
 | `--fail-on-swallowed` | Exit with code 3 if the script succeeded but errors were swallowed. Meant for CI. |
-| `--strict` | Also count errors that a handler for a specific type silently ignored, or that `gather()` returned as a result ([more](report.md#strict)). |
+| `--strict` | Also count errors that a handler for a specific type silently ignored, or that it got as a result, for example from `gather()` ([more](report.md#strict)). |
 | `--baseline FILE` | Accept the errors listed in `FILE`, so only new ones count as swallowed ([more](report.md#accepting-errors-you-know-about)). |
-| `--write-baseline FILE` | List the errors swallowed in this run in `FILE`, to use with `--baseline`. The exit code is the script's own. |
+| `--write-baseline FILE` | List the errors that this run reports in `FILE`, to use with `--baseline`. The exit code is the script's own. |
 | `--json FILE` | Also write the full report to `FILE` as JSON ([format](report.md#json-format)). |
 | `--include DIR` | Also watch the code in `DIR`, wherever it is. Repeat it for more folders. |
 | `--top N` | How many functions the timing table shows (default 10). |
@@ -48,9 +48,12 @@ The standard library and installed packages (anything in `site-packages` or `dis
 watched, unless `--include` names a folder inside them. An error raised inside a library still shows up
 if it reaches your code: hushed then reports the line in your code that called the library.
 
+A zip file with Python code in it is watched like a folder. Code that has no file at all, as in
+`exec("...")` or `python -c "..."`, isn't watched.
+
 When nothing was swallowed, the report says how many files it watched: `✓ no swallowed errors  (3 files
-watched)`. If that's fewer than you expect, your code is somewhere else, for example in `site-packages`
-because the program is installed. Name its folder with `--include`.
+watched)`, or `(3 files watched in 5 processes)`. If that's fewer files than you expect, your code is somewhere
+else, for example in `site-packages` because the program is installed. Name its folder with `--include`.
 
 ### Exit codes
 
@@ -104,8 +107,7 @@ are listed as never run.
 It watches the same code `hushed run` would: the folder of the script Python was started with, or
 the current directory for `python -m`. It never changes the program's exit code. Inside
 `hushed run` the import does nothing, so the report isn't printed twice. `multiprocessing` workers
-and forked children don't print reports of their own; the report [says](report.md) that they weren't
-watched.
+and forked children don't print reports of their own: what happened there is in the program's report.
 
 Its options are environment variables, so they can be changed without touching the code:
 
@@ -133,6 +135,7 @@ or write the report with `HUSHED_JSON` and check it afterwards, as
 | `FORCE_COLOR` | Use colours even when the output isn't a terminal (for example in CI logs). |
 | `TERM=dumb` | Never use colours. |
 | `HUSHED`, `HUSHED_*` | Options for [`import hushed`](#import-hushed). |
+| `HUSHED_WORKERS=0` | Don't watch `multiprocessing` workers and forked children. The report then says that they weren't. |
 
 When the output can't show the report's symbols (for example a legacy Windows console redirected
 to a file), hushed falls back to plain ASCII instead of failing.
